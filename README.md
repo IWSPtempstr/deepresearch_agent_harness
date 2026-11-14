@@ -216,7 +216,6 @@ flowchart TB
         GATEWAY[LLM 网关<br/>failover/限流/计量]
         OBS[Prometheus + OTel + Grafana]
         TENANT[多租户<br/>tenants/api_keys/tenant_id]
-        SCHOLAR[学术检索源<br/>OpenAlex + arXiv]
     end
 
     subgraph HARNESS["Agent Harness Runtime"]
@@ -253,7 +252,7 @@ flowchart TB
 
     subgraph DATA["Evidence & Data Plane"]
         direction LR
-        WEB[(Tavily Web)]
+        WEB[(Web APIs<br/>Tavily + OpenAlex/arXiv)]
         GRAPH[(Neo4j GraphRAG)]
         SQL[(SQLite)]
         ART[(Artifact Store)]
@@ -287,11 +286,15 @@ flowchart TB
 
 ## 信息源与研究工作流
 
-每个 Run 冻结一种信息源，禁止执行过程中跨源污染：
+信息源按**通道（channel）**冻结：Run 创建时写入 `config_snapshot.sources`（主通道在前），执行与验收都以该集合为唯一权威，运行中不得扩大或变更（多来源契约 v2，零 DDL）：
 
 - **graphrag**：私域文档、Chunk 向量检索、实体关系图和 Community 全局检索；
-- **web**：Tavily 联网搜索；
+- **web**：**聚合通道**，同一 `source_mode='web'` 下包含多个检索 API——Tavily 联网搜索（`web_search`）与学术检索 OpenAlex/arXiv（`scholar_search`，免 key 常开）；证据行按具体 API 记录 `provider` 归属；
+- 历史 `scholar` 独立通道已并入 web：旧 Run 只读可恢复，新请求在 API 边界归一化为 web；
+- 多来源 Run（如 `sources=["web","graphrag"]`）由组合 Router 按工具所属通道派发，无跨通道 fallback；`source_match` 按"通道 ∈ 冻结集合 且 provider 与通道一致"验收；
 - Memory 与历史对话仅用于理解问题，不可充当本轮研究证据。
+
+前端来源选择器支持多选（至少一个，首位为主通道）；Tavily 未配置时 web 通道自动改用学术 API 并显式披露。
 
 Harness 实际支持唯一工作流（`WorkflowMode`，见 `src/deepresearch_agent/harness/contracts.py`）：
 
@@ -307,7 +310,7 @@ Harness 实际支持唯一工作流（`WorkflowMode`，见 `src/deepresearch_age
 |---|---|
 | Agent / LLM | LangChain、LangGraph、OpenAI-compatible API |
 | Harness | Python、Pydantic、异步状态机、Durable Event、Checkpoint |
-| Retrieval | Tavily、Neo4j 5.22、APOC、GDS、Faiss、SentenceTransformers |
+| Retrieval | Tavily、OpenAlex、arXiv、Neo4j 5.22、APOC、GDS、Faiss、SentenceTransformers |
 | Backend | FastAPI、SSE、SQLAlchemy、SQLite、Alembic |
 | Frontend | React 18、TypeScript、Vite、TanStack Query、Motion |
 | Deployment | Docker Compose、Nginx、Uvicorn |
@@ -349,14 +352,15 @@ cp .env.example .env
 | OPENAI_BASE_URL | 模型服务地址 |
 | OPENAI_LLM_MODEL | 生成模型 |
 | OPENAI_EMBEDDINGS_MODEL | 向量模型 |
-| TAVILY_API_KEY | Web 联网模式密钥 |
+| TAVILY_API_KEY | Web 聚合通道的 Tavily API（缺失时 web 通道自动改用学术 API 并在 UI 披露） |
 | NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD | 私域 GraphRAG |
 | APP_DATABASE_URL | SQLite（默认）或 `postgresql+asyncpg://...`（平台模式） |
 | REDIS_URL | 平台模式队列/SSE 扇出；为空走进程内实现（单机兼容） |
 | RUN_LEASE_SECONDS / RECOVERY_SCAN_SECONDS | 租约 TTL 与接管扫描间隔（默认 30/15s，接管窗口上界 45s） |
 | LLM_FALLBACK_BASE_URL / LLM_FALLBACK_API_KEY | 备用 provider；配置后自动启用 LLM 网关 failover |
 | TENANT_AUTH_REQUIRED | 多租户强制认证（有 api_keys 时自动启用） |
-| OPENALEX_MAILTO | 学术检索 polite pool 标识（source_mode=scholar，免 key） |
+| OPENALEX_MAILTO | 学术检索 polite pool 标识（web 聚合通道学术 API，免 key 常开） |
+| RUN_MAX_TAVILY_CALLS / RUN_MAX_SCHOLAR_API_CALLS | web 聚合通道内 Tavily 与学术 API 的独立调用上限 |
 | RUN_MAX_LLM_TOKENS / RUN_WALL_TIME_SECONDS | Harness 预算 |
 | FRONTEND_PORT | 前端端口，默认 5173 |
 
@@ -451,7 +455,7 @@ cd frontend
 npm run build
 ~~~
 
-当前完整后端回归：**218 个用例**（`python -m pytest tests/ --collect-only -q | tail -1` 统计口径；实际通过数以最近一次 CI 运行为准）；前端 TypeScript 类型检查与生产构建通过。
+当前完整后端回归：**685 passed / 4 skipped**（含 Harness/澄清闭环/暂停取消竞态/SSE 分页/报告修订继承/多来源契约与执行/来源聚合等专项套件）；前端 TypeScript 类型检查与生产构建通过，浏览器验收脚本（`tests/acceptance/browser_acceptance.py`，本地 fake driver）覆盖创建会话→执行→报告→验证→下载→系统状态全链路。
 
 ### 系统量化评测
 
@@ -477,14 +481,16 @@ python scripts/evaluate_runs.py --labels evals/system/cases.json --retrieval-k 1
 |---|---|---|
 | GET | /api/v1/health | 系统与依赖健康检查 |
 | POST/GET | /api/v1/sessions | 创建或查询会话 |
-| POST | /api/v1/sessions/{id}/messages | 发送消息并创建 Run |
+| POST | /api/v1/sessions/{id}/messages | 发送消息并创建 Run（`sources` 可多选，创建时冻结来源集合） |
 | GET | /api/v1/sessions/{id}/whiteboard | 全链路白板日志 |
-| GET | /api/v1/runs/{id} | Run 状态、阶段与预算 |
+| GET | /api/v1/runs/{id} | Run 状态、阶段、预算与冻结来源集合 |
 | GET | /api/v1/runs/{id}/events | Durable SSE 事件流 |
 | GET | /api/v1/runs/{id}/evidence | Evidence Ledger |
 | GET | /api/v1/runs/{id}/report | 报告与 Contract 结果 |
-| POST | /api/v1/runs/{id}/pause | 在安全阶段边界暂停并保存 Checkpoint |
-| POST | /api/v1/runs/{id}/cancel | 取消任务 |
+| GET | /api/v1/runs/{id}/report/download | 下载已验收报告 Markdown（仅 completed） |
+| POST | /api/v1/runs/{id}/clarifications | 提交澄清回答（幂等；实际问题展示在 Run 详情） |
+| POST | /api/v1/runs/{id}/pause | 登记暂停请求，由持有租约的 worker 在安全边界确认（队列模式） |
+| POST | /api/v1/runs/{id}/cancel | 取消任务（远端 worker 持租约时由其确认） |
 | POST | /api/v1/runs/{id}/resume | 从 Checkpoint 恢复同一 Run |
 | GET/PATCH | /api/v1/memories | Curated Memory 管理 |
 | GET/POST | /api/v1/skills | Skill 查看、评测、启用与回滚 |
