@@ -1,12 +1,17 @@
 # 提交规范（Conventional Commits + 中文摘要）
 
-本仓库现行风格的形式化，不引入新工具、不装 git hook。标题格式：
+本仓库现行风格的形式化，不引入新工具、不装 git hook。
+
+**生效范围**：本规范自 `docs/specs/dev-workflow/` 特性合入起生效（`main@02daa48`，2026-12-05），只判定该点之后的新增提交；合入前的历史提交是风格的**来源样本**，不回溯改造，也不按本节判为不合格。
+
+标题格式：
 
 ```
 <type>(<scope>): <stage> <中文摘要>
 ```
 
 - `type` 与 `scope` 用 ASCII 小写；冒号后一个空格；`<stage>` 可省略；摘要用中文，≤72 字符可见。
+- 生效前的存量标题存在格式差异，属不回溯范围：父提交 `467a4ad` 及之前 60 条 Conventional Commits 风格标题里，有 7 条冒号后无空格（如 `176ba39 feat(phase-2):完成阶段2开发：统一RetrievalProvider 与 Tavily`），`git log --format='%s' 467a4ad | grep -cE '^[a-z]+(\([^)]*\))?!?:[^ ]'` 实测为 7。
 - 正文（可选）用中文说明**为什么**与**如何验证**，每行 ≤100 字符。
 
 ## type 取值
@@ -23,10 +28,12 @@
 | `chore` | 忽略规则、脚本杂项等无行为影响 |
 | `revert` | 回滚提交 |
 
-## scope 取值（对齐历史提交）
+## scope 取值（推荐，非穷举）
 
-`sources`、`runtime`、`harness`、`ui`、`sse`、`entry`、`planner`、`spec`、`readme`、`agents`、`workflow`、`scripts`、`cache`、`deploy`、`pages`。
+推荐取值：`sources`、`runtime`、`harness`、`ui`、`sse`、`entry`、`planner`、`spec`、`readme`、`agents`、`workflow`、`scripts`、`cache`、`deploy`、`pages`。
 
+- 本节是**推荐集合，不是穷举清单**：历史提交里另有 `phase-2`（`176ba39`）、`phase-3`（`86d0335`）、`acceptance`（`ea707f3`）等取值，以及 `phase-4/5`（`ee1b83b`）、`phase-6/7/8`（`252afe8`）、`frontend/ds`（`9d77297`）这类复合写法。实际历史比上面的清单更宽，遇到未列出的模块用新 scope 即可，不必硬塞进推荐值。
+- 上面的推荐清单并非全部来自历史：`readme`、`agents`、`scripts` 在合入前基线 `467a4ad` 的历史提交中命中 0 次（`git log --format='%s' 467a4ad | grep -cE '^[a-z]+\((readme|agents|scripts)\)'` 实测为 0），是本特性合入时随清单一并引入的新推荐值。
 - 新增 scope 时同步在本文件补一行，并与 `docs/specs/<slug>/` 的模块划分对得上。
 - 一次提交只涉及一个主要 scope；跨多个 scope 说明变更该拆分。
 

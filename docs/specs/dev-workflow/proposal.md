@@ -16,7 +16,9 @@
   - `git diff --check` 在开工点干净。
 - 用户要求：联网调研后给出完整工作流程（方案调研、分析、设定 spec、开发、测试、code review、提交、推送），并在**本项目落地实施**；沿用既有 SDD 惯例，不另起体系、不重命名既有目录。
 - 本次交付范围：规范文档（根 `AGENTS.md`、`docs/workflow/`、`docs/specs/_TEMPLATE/`）+ 一个 stdlib-only 机器门脚本 `scripts/workflow_gate.py` + 本规范目录。**不修改任何业务代码、测试用例、既有 `docs/specs/*`、`requirements*.txt`、`pytest.ini`、`.github/workflows/ci.yml`。**
-- 状态：`delivered`（本分支已交付并开 PR，等待人工合并；未合入 `main`，未自行 merge/approve）。
+- 状态：`delivered`（PR #8 已由人工于 2026-12-05 以 **squash merge** 合入 `main`，合并提交 `02daa485c2a00d5d9d12bb380df70ffca5bb67bf`，
+  父提交即本节基线 `467a4ad`；分支提交链 `1720b3e`→`35c9c06`→`44be6e3`→`74e9e0e`→`57c0dc8` 不是 `main` 的祖先，
+  查询入口见 PR https://github.com/IWSPtempstr/deepresearch_agent_harness/pull/8 。本特性会话内未 push `main`、未 merge、未 approve 自身 PR，合入由人工决定并执行）。
 
 <!-- 填写指引
 - 基线 sha 必须是开工那一刻 origin/main 的提交，后续不得改成"当时最新的 main"。
@@ -81,5 +83,5 @@
 
 - 与 `docs/specs/coreact-consolidation/`：**补充而非替代**。该目录是四件套的真实格式样例（基线写法、`## T-4xx — 标题` + 九字段任务块、验收矩阵），本特性的 `_TEMPLATE/` 以它为模板；其编排语义结论与本特性无关。
 - 与 `docs/specs/{coreact-orchestration,file-splitting,production-readiness,runtime-hardening}/`：无冲突。这些目录缺「实际证据」属历史欠债，本特性只在 `docs/workflow/README.md` §11 记录清单，不改写其内容。
-- 与 `docs/runbooks/deploy-migrate-rollback.md`：该 runbook 是全仓唯一提到 `scripts/scan_secrets.py` 的文档；本特性沿用其"未接 CI"的事实描述，不把它写成已生效门禁。
+- 与 `docs/runbooks/deploy-migrate-rollback.md`：**在本特性合入前的基线 `main@467a4ad` 上**，该 runbook 是全仓唯一提到 `scripts/scan_secrets.py` 的文档（`git grep -n scan_secrets 467a4ad` 仅命中 `docs/runbooks/deploy-migrate-rollback.md:61`）；本特性沿用其"未接 CI"的事实描述，不把它写成已生效门禁。合入后该"唯一"不再成立——根 `AGENTS.md`、`docs/workflow/` 与本目录同样提到该脚本，而 `.github/workflows/ci.yml` 依旧没有任何 job 调用它。
 - 既有规范的历史交付记录不重写；冲突处以本规范明确标注的**未来目标**（如可选 CI 接入）为准，不把目标当现状。
