@@ -46,7 +46,7 @@
 - [x] `.env.example`：本次无新增/废弃变量，未改动该文件。
 - [x] `docs/specs/dev-workflow/tasks.md`：T-401…T-406 状态与「实际证据」已回填真实数据；T-407 在提交链与 PR 产生后回填 sha 与链接。
 - [x] `AGENTS.md`：命令表、架构边界、Landmines 与本次交付同步（含 gate 用法、lint 显式规则子集、`scan_secrets.py` 未接 CI 的现状、6 个既有失败基线）。
-- [x] `docs/workflow/README.md` §10 与 `scripts/workflow_gate.py` 的 skip 口径在 docstring（`:8`、`:50`）、`--help`（`:559`）、文档（`docs/workflow/README.md:166`）四处措辞一致；交付物上 `grep -rni "见 *warn"` 无命中（退出 1），汇总行改为指向状态行「（N 项跳过，逐条见上方状态行 checks[].status）」。
+- [x] `docs/workflow/README.md` §10 与 `scripts/workflow_gate.py` 的 skip 口径在 docstring（`:8`、`:50`）、`--help`（`:559`）、文档（`docs/workflow/README.md:166`，行号按 `main@02daa48`，校准 PR 后顺移至 `:170`）四处措辞一致；交付物上 `grep -rni "见 *warn"` 无命中（退出 1），汇总行改为指向状态行「（N 项跳过，逐条见上方状态行 checks[].status）」。
 
 ## 4. 已知限制与回滚交接（如实）
 
