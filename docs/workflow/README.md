@@ -142,9 +142,13 @@
 
 ## 9. 角色分工与并行隔离
 
-- **规划会话（planner）**：定范围、定档、批准 spec、裁决非目标扩张、决定是否合并。**不写实现代码**。
+- **规划会话（planner）**：定范围、定档、批准 spec、裁决非目标扩张，并判定 spec 层面是否达到合并条件。**不写实现代码**。
 - **执行 worker（implementer）**：在已批准 spec 下实现、自测、回填「实际证据」、开 PR。**不擅自扩范围、不自行 merge、不批准自己的 review**。
 - **独立 reviewer**：与 worker 不同 agent 或不同会话；输入 diff + spec，输出分级发现。
+- **元 bot（编排）**：负责 bot 之间的排程、worker 分派、把跨 bot 状态汇总给 owner，以及 item 的启停。
+  **不接管 spec 冻结权**：不定范围、不定档、不批准 spec、不裁决非目标扩张、不判定合并条件——这五项仍归 planner。
+  理由：合并的**执行权限**不在任何 bot 手上，而在仓库分支保护与人工批准上（远端 `main` 实测 `required_approving_review_count=1`、
+  `strict=true`、`enforce_admins=false`；PR #8 实测 `gh pr view 8 --json reviews` 为空数组，即合入前未收到任何批准评审，是在该设置下由人工直接 squash 合入的）。
 - 冲突裁决：spec 与代码不一致时以 spec 为准；spec 需变更时由 planner 批准后再改。
 - **并行 worker 隔离规则**：
   1. 每个 worker 一个独立 worktree + 独立分支，禁止共享 dirty 工作区；
@@ -206,7 +210,10 @@ ruff check --select F821,F811,F401 $(git diff --name-only origin/main..HEAD -- '
 这些目录是**历史交付记录**，按 landmine 规则不得回填式改写其已完成结论；`--all` 只作摸底，PR 门禁一律用 `--baseline`。
 
 **secrets 扫描未接 CI**：`scripts/scan_secrets.py` 实测可用（`python3 scripts/scan_secrets.py --project-root . src/` 退出 0），
-但全仓仅 `docs/runbooks/deploy-migrate-rollback.md` 提到它，`.github/workflows/` 只有 `ci.yml` 且**没有任何 job 调用**。
+`.github/workflows/` 只有 `ci.yml` 且**没有任何 job 调用**（合入后仍成立：`grep -rn scan_secrets .github/` 退出 1）。
+「全仓仅 `docs/runbooks/deploy-migrate-rollback.md` 提到它」是**本特性合入前**的历史状态——在父提交 `467a4ad`
+上实测 `git grep -n scan_secrets 467a4ad` 只命中该 runbook 的 `:61`；自 `main@02daa48` 起，根 `AGENTS.md`、
+`docs/workflow/`（本文件与 `commit-convention.md`、`checklists/`）和本特性 `docs/specs/dev-workflow/` 同样提到该脚本。
 文档一律按"可选接入"描述，不得写成已生效门禁。
 
 ## 12. 可选 CI 接入方案（**本次未修改 `.github/workflows/ci.yml`**）

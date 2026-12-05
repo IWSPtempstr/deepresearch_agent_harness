@@ -74,6 +74,8 @@ lint 口径说明：仓库**没有任何 ruff 配置**（无 `ruff.toml`、`.ruf
 
 - 提交信息：Conventional Commits + 中文摘要，`type(scope): <阶段标记> <中文摘要>`，
   如 `feat(sources): S4 多来源验收语义`、`docs(readme): 补充评测口径`。规则与 scope 取值见
-  `docs/workflow/commit-convention.md`。
+  `docs/workflow/commit-convention.md`。该规范自 `docs/specs/dev-workflow/` 特性合入起生效
+  （`main@02daa48`，2026-12-05），只判定该点之后的新增提交；合入前的历史提交（如 `176ba39`
+  `feat(phase-2):完成阶段2开发：…`，冒号后无空格）不回溯改造，也不按该规范判为不合格。
 - 一次提交一个可解释的变更；不混无关文件。禁止 `git commit --no-verify`。
 - 文档与代码同步：改行为要同步对应 `docs/specs/<slug>/`，否则 `workflow_gate.py` 的 `spec` 项会 BLOCK。
