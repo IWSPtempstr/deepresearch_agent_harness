@@ -98,14 +98,14 @@
 
 ## T-407 — 验收回填、提交与推送开 PR
 
-- 状态：in-progress
+- 状态：done
 - 前置：T-402、T-403、T-404、T-405、T-406
 - 目标：回填四件套真实证据，按提交规范分提交，推送分支并开 PR（base `main`），PR 描述含 gate 原样输出。
 - 涉及：`docs/specs/dev-workflow/acceptance.md`、git 提交链、GitHub PR。
 - 动作：写 acceptance 矩阵（每行一个结论，未跑项显式 NOT VERIFIED）；`git status --porcelain` 确认无产物入库；分 4 个提交；`git push -u origin HEAD`；`gh pr create --base main` 用 `checklists/pr-description.md` 填写。
 - 验收：提交信息符合 `commit-convention.md`；无 `--no-verify`；未 push `main`、未 merge、未 approve；PR 描述含至少一条 gate 原样输出（末行 `VERDICT:`）与 `--json` 产物路径；`--baseline origin/main` 在四件套齐备后为 `VERDICT: PASS`。
 - 预期证据：提交链 sha、PR 链接、最终 gate JSON 与状态行原文。
-- 实际证据：提交链与 PR 链接在 T-407 完成时回填于本文件下方与 `acceptance.md` §1；当前已完成的前置校验为 `git status --porcelain` 仅列出 `AGENTS.md`、`docs/workflow/`、`docs/specs/_TEMPLATE/`、`docs/specs/dev-workflow/`、`scripts/workflow_gate.py` 五项（无 `reports/`、`.pytest-tmp/`、`data/`、`cache/`、`outputs/`、`__pycache__/`），`git diff --check` 干净，`ruff check --select F821,F811,F401 scripts/workflow_gate.py` → `All checks passed!`，`python3 scripts/scan_secrets.py --project-root . AGENTS.md docs/workflow docs/specs/_TEMPLATE docs/specs/dev-workflow scripts/workflow_gate.py` → `Secret scan passed (5 targets, configured values never printed).` 退出 0。
+- 实际证据（2026-12-05 回填，基线 `merge-base origin/main HEAD` = `467a4adb8f0182064669029d1a8d0b41fb4434d1`；回归 6 failed / 679 passed / 4 skipped，与开工基线一致，本次不新增测试用例；gate 自检 `ruff check --select F821,F811,F401 scripts/workflow_gate.py` → `All checks passed!`；`git diff --check` 干净）。提交链四个提交，全部常规提交（无 `--no-verify`）：`1720b3e` `docs(agents): 新增 agent 工作流地图与命令实测表`（`AGENTS.md`，79 行）；`35c9c06` `docs(workflow): 八阶段流程、spec 模板与自查清单`（`docs/workflow/README.md` 247 行 + `commit-convention.md` 71 行 + `checklists/{spec-readiness 40,self-review 59,pr-description 77}.md`）；`44be6e3` `feat(scripts): 新增 workflow_gate 确定性验收门`（`scripts/workflow_gate.py`，753 行，stdlib only）；`74e9e0e` `docs(spec): 落地 dev-workflow 四件套与验收证据`（`docs/specs/_TEMPLATE/` 217 行 + `docs/specs/dev-workflow/` 442 行）。分支 `IWSPtempstr/wf-workflow` 已推送，PR https://github.com/IWSPtempstr/deepresearch_agent_harness/pull/8 （base `main`，15 changed files / +1985 / -0），描述按 `docs/workflow/checklists/pr-description.md` 填写（含中文字段名 `关联 spec 路径`），内含 `--baseline origin/main` 与 `--all` 两条 gate 原样输出（末行 `VERDICT: PASS` / `VERDICT: BLOCK`）及 `--json` 产物路径。回填后复跑 `python3 scripts/workflow_gate.py --baseline origin/main --ruff /home/deepresearch_agent_harness/.venv/bin/ruff --json /tmp/wgt407/base.json --evidence-dir /tmp/wgt407/ev_base` → 退出 0，`汇总：通过 3 · 失败 0 · 跳过 2`，末行 `VERDICT: PASS`，`spec PASS（1 个规范目录 · 解析 7 个任务块 · 命中 0 处）`，`ruff PASS（1 个变更 Python 文件 · 无命中 · ruff 0.17.4）`，`secrets`/`pytest` 为 SKIP（本工作区无 `.env`、未传 `--pytest`），故 PASS 仅代表已执行检查无失败。未 push `main`、未 merge、未 approve 自身 PR。
 - 风险：PR 的 CI 结果由 `ci.yml` 既有 job 决定，本特性未接入任何 CI job；6 个既有失败在无 key 环境会复现，评审侧需按 proposal §1 基线归因。
 
 ## 进度
@@ -118,4 +118,4 @@
 | T-404 | done | 同 T-403 提交 | `_` 前缀被 gate 按模板排除 |
 | T-405 | done | `feat(scripts): 新增 workflow_gate 确定性验收门` | stdlib only，ruff 自检通过 |
 | T-406 | done | 同 T-405 提交 | 6 用例实跑，证据在 `/tmp` |
-| T-407 | in-progress | `docs(spec): 落地 dev-workflow 四件套与验收证据` | sha / PR 链接完成后回填 |
+| T-407 | done | `docs(spec): T-407 回填提交链与 PR 链接` | 提交链 `1720b3e`/`35c9c06`/`44be6e3`/`74e9e0e`，PR #8 |

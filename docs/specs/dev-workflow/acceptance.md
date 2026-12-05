@@ -12,6 +12,7 @@
   - 未回填历史 spec 的「实际证据」欠债（受检 6 目录 / 解析 55 任务块 / 命中 38 处，集中在 4 个目录），只列清单。
   - 未做 gate 对开发速度影响的任何效果实验或基准测试。
   - 未接入 CI：`workflow_gate.py` 与 `scan_secrets.py` 均无 CI job 调用，`proposal.md` 与 README §12 只给可粘贴方案。
+- 提交链与 PR（T-407 回填，2026-12-05）：基线 `merge-base origin/main HEAD` = `467a4adb8f0182064669029d1a8d0b41fb4434d1`；四个常规提交 `1720b3e`（`docs(agents)`，根 `AGENTS.md`）→ `35c9c06`（`docs(workflow)`，八阶段主文档 + commit-convention + 三份清单）→ `44be6e3`（`feat(scripts)`，`scripts/workflow_gate.py`）→ `74e9e0e`（`docs(spec)`，`_TEMPLATE` 与 `dev-workflow` 四件套）；分支 `IWSPtempstr/wf-workflow` 已推送，PR #8 https://github.com/IWSPtempstr/deepresearch_agent_harness/pull/8 （base `main`，15 changed files / +1985 / −0）。回填后复跑 `--baseline origin/main` 仍为 `VERDICT: PASS`（原样输出见 §6.1）。未 push `main`、未 merge、未 approve 自身 PR。
 
 <!-- 填写指引
 本节是"证据边界"：读者要能据此区分已验证与未验证。任何未跑的项目显式写"未验证"，
