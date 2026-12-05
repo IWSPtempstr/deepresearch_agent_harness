@@ -6,6 +6,43 @@ on:
   pull_request:
 
 jobs:
+  workflow-gate:
+    # CI 值守 item 14：把 scripts/workflow_gate.py 接成 PR 门禁。
+    # 口径是 --baseline <目标分支>，不是 --all（--all 是全仓摸底，会撞上
+    # docs/workflow/README.md §11 的历史欠债，门禁随即恒红被忽略）。
+    # 只在 PR 上跑：push 事件没有 GITHUB_BASE_REF，且 push-to-main 的 merge-base 就是
+    # HEAD 本身，变更集为空 → 四项 skip、只剩 whitespace pass，那个 PASS 没有门禁含义。
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0            # 默认 shallow 克隆拿不到 merge-base，基线解析会失败判 ERROR
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-ci.txt
+      # 本 PR 不含 .py 变更，workflow_gate 的 ruff 项会按作用域 skip（不是按安装状态），
+      # 因此单独打印版本，证明钉住的 ruff 在 runner 上真的装上了。
+      - name: 确认 ruff 已安装（钉版本）
+        run: ruff --version
+      - name: 工作流验收门（PR 门禁口径 --baseline 目标分支）
+        # --evidence-dir 必带：不带时 Evidence.write() 在 dir 为 None 时直接 return ""，
+        # 失败行的「证据文件」字段恒为“未落盘（传 --evidence-dir 生成）”，评审方拿不到原始输出。
+        run: |
+          python3 scripts/workflow_gate.py \
+            --baseline "origin/$GITHUB_BASE_REF" \
+            --json reports/gate/wf-ci-gate.json \
+            --evidence-dir reports/gate/wf-ci-gate/
+      - uses: actions/upload-artifact@v4
+        if: always()               # BLOCK / ERROR 也要留证据
+        with:
+          name: workflow-gate-report
+          path: |
+            reports/gate/wf-ci-gate.json
+            reports/gate/wf-ci-gate/
+
   backend-tests:
     runs-on: ubuntu-latest
     env:

@@ -42,3 +42,7 @@ opentelemetry-sdk>=1.20,<2.0
 # 测试
 pytest>=8.0,<10.0
 pytest-asyncio>=0.23,<2.0
+
+# lint（workflow_gate 的 ruff 项依赖）：钉死版本，与本地实测的 ruff 一致。
+# 不装 ruff 时 workflow_gate 的 ruff 项只会 skip，而 skip 不进判决 —— 门禁少一项且看不出来。
+ruff==0.17.4
