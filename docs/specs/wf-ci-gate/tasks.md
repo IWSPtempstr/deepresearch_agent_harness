@@ -87,26 +87,26 @@
 
 ## T-407 — 提交、推送分支并开 PR
 
-- 状态：pending
+- 状态：done
 - 前置：T-406
 - 目标：把代码改动与 spec 产物作为同一批提交落到 `feat/ci-workflow-gate`，并向 `main` 开 PR。
 - 涉及：git 分支与远端。
 - 动作：从 fetch 后的 `origin/main` 起的分支上提交，信息 `ci(workflow): 把 workflow_gate 接进 CI 作为 PR 门禁`，body 指回 CI 值守 item 14 与 owner 决定；`git push -u origin HEAD`；`gh pr create --base main` 同标题；开出来先把链接报 coordinator。
 - 验收：`gh pr view` 能读到 PR，base 为 `main`，未 merge、未 push main。
 - 预期证据：提交 sha、PR 链接。
-- 实际证据：本任务尚未执行；执行后在此回填提交 sha 与 PR 链接（当前分支 `feat/ci-workflow-gate` 尚未 push）。
+- 实际证据（2026-12-05）：单提交 `b6a3c974bffe866bb37bb78b6e3d3022eb652ceb`（标题 `ci(workflow): 把 workflow_gate 接进 CI 作为 PR 门禁`，body 指回 CI 值守 item 14 与 owner 决定）已落在 `feat/ci-workflow-gate` 并经 `git push -u origin HEAD` 推送成功（`git rev-parse origin/feat/ci-workflow-gate` 与本地 HEAD 同为该 sha）；PR #10 base `main` ← head `feat/ci-workflow-gate`，`git diff --shortstat origin/main..HEAD` 为 `7 files changed, 558 insertions(+)`，链接 https://github.com/IWSPtempstr/deepresearch_agent_harness/pull/10；`gh pr view 10` 读回 state=OPEN、mergeable=MERGEABLE（mergeStateStatus=BLOCKED，即仓库要求评审批准），未 merge、未 push main。
 - 风险：不 merge、不 push main；PR 归本 worker 值守到 ready to merge。
 
 ## T-408 — 首个 run 实证并写 PR 评论
 
-- 状态：pending
+- 状态：done
 - 前置：T-407
 - 目标：用 CI 真实 run 证明接线生效，而非只靠本地推断。
 - 涉及：GitHub Actions run 与 PR 评论。
 - 动作：`gh run view` 读 `workflow-gate` job 的 `reports/gate/wf-ci-gate.json` artifact，逐条核对三项判据：`whitespace == pass`、`verdict != ERROR` 且 `exit_code != 2`、`ruff` 的 note 是「变更中无 Python 文件」而不是「未找到 ruff（.venv/bin/ruff、PATH、python -m ruff 均不可用）」；把结论与 `--json` 原文（不只 verdict 行）写进 PR 评论。
 - 验收：三项判据在 run 日志/JSON 中可指认；若 ruff note 落在「未找到 ruff」则说明 pin 未装到位，回去修 `requirements-ci.txt`。
 - 预期证据：`gh run view` 输出、artifact 内 JSON 的 `checks[]` 摘录。
-- 实际证据：本任务依赖 T-407 的 PR 先存在，当前尚无 run 可观；run 出来后在此回填 run id 与三项判据的实际值。
+- 实际证据（2026-12-05）：run 47504341174 的 `workflow-gate` job（id 145625137236）结论 `success`，`gh api` 读回 10 个步骤条目全部 success（含 `确认 ruff 已安装（钉版本）` 与 `工作流验收门（PR 门禁口径 --baseline 目标分支）`）；artifact `workflow-gate-report`（id 15925567952，2344 B）含 `wf-ci-gate.json` 与 `whitespace.log`/`secrets.log`/`spec.log` 三份日志（`check_ruff` `:264-265` 与 `check_pytest` `:525-527` 的 skip 在 `ev.write()` 之前 return，故不是五份）。末行 `VERDICT: PASS`、JSON `exit_code: 0`、`baseline_sha: 02daa485c2a00d5d9d12bb380df70ffca5bb67bf`、`baseline_ref: origin/main`。三项判据实测值：`whitespace` 为 `pass`（note「共执行 3 次空白检查，均干净（变更 7 个文件）」）；`verdict != ERROR` 且 `exit_code != 2`，五条 note 中无「门未执行：」前缀；`ruff` 的 note 以「变更中无 Python 文件」开头且 `details: []`，不是「未找到 ruff（.venv/bin/ruff、PATH、python -m ruff 均不可用）」，同 run 步骤日志另有 `ruff 0.17.4` 一行佐证 pin 已装到位。两条边界如实记录：JSON 的 `head_sha` 是 PR merge ref 提交 `b62cacdc730233ea23996e174be81129a2e4b420`（parents 为 `02daa485…` 与 `b6a3c974…`），不是分支头；本 run 只证明绿路径接线正确，`BLOCK` 分支未被触发过，首个 `BLOCK` 实证要等下一个 `docs/specs/` 证据不合格或带空白问题的 PR。全部原文见 `acceptance.md` §6。
 - 风险：首个 run 可能因 `spec` 内容问题判 BLOCK —— 属正常门禁行为，按提示补 spec，不改脚本。
 
 ## 进度
@@ -119,5 +119,5 @@
 | T-404 | done | — | `.gitignore:46` |
 | T-405 | done | — | 六条命令已跑；ruff skip 归因为作用域 |
 | T-406 | done | — | 四件套齐备，spec 项 pass |
-| T-407 | pending | — | 待提交与开 PR |
-| T-408 | pending | — | 待首个 run 实证 |
+| T-407 | done | b6a3c974 | 分支已 push，PR #10 已开（base `main`，7 文件 +558/−0，OPEN 未 merge） |
+| T-408 | done | 同上 | run 47504341174 的 `workflow-gate` job success，`VERDICT: PASS`/exit 0，三项判据实测通过 |

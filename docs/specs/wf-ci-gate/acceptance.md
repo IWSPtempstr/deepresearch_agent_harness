@@ -214,11 +214,84 @@ ruff 0.17.4
 
 这正是本 PR 坚持 `--baseline`、拒绝 `--all` 的原因：`--all` 是全仓摸底（脚本 `:561`/`:566` 的 help 自己写着「本模式不接 CI」），拿它当 PR 门禁会因历史账恒红而被忽略，等于门禁失效。
 
-## 6. 首个 CI run 实证（T-408，待回填）
+## 6. 首个 CI run 实证（T-408，已回填）
 
-- PR：见 `tasks.md` T-407「实际证据」回填的链接（base `main`，未 merge、未 push main）。
-- 待填：`gh run view` 的 run id、`workflow-gate` job 结论、artifact `workflow-gate-report` 内 `reports/gate/wf-ci-gate.json` 的 `checks[]` 摘录，以及 §4 三项判据的逐条指认。
-- 若 `ruff` 的 note 落在「未找到 ruff」→ 说明 `ruff==0.17.4` 未装到位，回去改 `requirements-ci.txt`；若 `verdict == ERROR` → 说明 `fetch-depth` 或基线传法失效，回去改 `ci.yml`。两种都不允许用改 gate 脚本或加 `--all` 的方式绕过。
+- PR #10（base `main` ← head `feat/ci-workflow-gate`，提交 `b6a3c974bffe866bb37bb78b6e3d3022eb652ceb`，7 文件 +558/−0）：https://github.com/IWSPtempstr/deepresearch_agent_harness/pull/10
+- run 47504341174（workflow `CI`，event `pull_request`，结论 success）：https://github.com/IWSPtempstr/deepresearch_agent_harness/actions/runs/47504341174
+- `workflow-gate` job（id 145625137236）结论 `success`，`gh api repos/<org>/<repo>/actions/jobs/145625137236` 读回 10 个步骤条目全部 success：`Set up job`、`Run actions/checkout@v4`、`Run actions/setup-python@v5`、`Run pip install -r requirements-ci.txt`、`确认 ruff 已安装（钉版本）`、`工作流验收门（PR 门禁口径 --baseline 目标分支）`、`Run actions/upload-artifact@v4`、`Post Run actions/setup-python@v5`、`Post Run actions/checkout@v4`、`Complete job`：https://github.com/IWSPtempstr/deepresearch_agent_harness/actions/runs/47504341174/job/145625137236
+- artifact `workflow-gate-report`（id 15925567952，2344 B）实测含 4 个文件：`wf-ci-gate.json` 与 `wf-ci-gate/whitespace.log`、`wf-ci-gate/secrets.log`、`wf-ci-gate/spec.log` —— 是 **3 份日志而非 5 份**，原因见 `design.md` §2（`check_ruff` `:264-265` 与 `check_pytest` `:525-527` 的 skip 分支在 `ev.write()` 之前 return；`check_secrets` 的 skip 经 `finish()` `:316-318` 仍写盘）。
+- runner 步骤日志原文（节选，证明 `ruff==0.17.4` 装到位且 gate 真跑）：
+
+```
+2026-12-05T09:27:52.5012382Z Successfully installed ... pytest-9.2.0 pytest-asyncio-1.5.0 ... ruff-0.17.4 ...
+2026-12-05T09:27:53.2071432Z ruff 0.17.4
+2026-12-05T09:27:53.3269722Z VERDICT: PASS
+```
+
+- artifact 内 `wf-ci-gate.json` 原文（`gh run download 47504341174 -n workflow-gate-report`）：
+
+```json
+{
+  "tool": "workflow_gate",
+  "version": 1,
+  "baseline_ref": "origin/main",
+  "baseline_sha": "02daa485c2a00d5d9d12bb380df70ffca5bb67bf",
+  "head_sha": "b62cacdc730233ea23996e174be81129a2e4b420",
+  "verdict": "PASS",
+  "exit_code": 0,
+  "checks": [
+    {
+      "id": "whitespace",
+      "status": "pass",
+      "evidence": "git diff --check 02daa485c2a00d5d9d12bb380df70ffca5bb67bf..HEAD ; git diff --check ; git diff --cached --check",
+      "details": [],
+      "note": "共执行 3 次空白检查，均干净（变更 7 个文件）"
+    },
+    {
+      "id": "ruff",
+      "status": "skip",
+      "evidence": "",
+      "details": [],
+      "note": "变更中无 Python 文件（含 --all 下无 .py 的情形） · PASS 只表示「已执行的检查无失败」，不表示「全部检查都已执行」——本项未执行，须由调用方按证据缺失处理"
+    },
+    {
+      "id": "secrets",
+      "status": "skip",
+      "evidence": "/opt/hostedtoolcache/Python/3.11.18/x64/bin/python3 scripts/scan_secrets.py --project-root /home/runner/work/deepresearch_agent_harness/deepresearch_agent_harness .github/workflows/ci.yml .gitignore docs/specs/wf-ci-gate/acceptance.md docs/specs/wf-ci-gate/design.md docs/specs/wf-ci-gate/proposal.md docs/specs/wf-ci-gate/tasks.md requirements-ci.txt",
+      "details": [],
+      "note": "无可用 `.env` 密钥值（/home/runner/work/deepresearch_agent_harness/deepresearch_agent_harness/.env），值比对未生效 · PASS 只表示「已执行的检查无失败」，不表示「全部检查都已执行」——本项未执行，须由调用方按证据缺失处理"
+    },
+    {
+      "id": "spec",
+      "status": "pass",
+      "evidence": "git diff --name-only 02daa485c2a00d5d9d12bb380df70ffca5bb67bf..HEAD -- docs/specs ; git diff --name-only -- docs/specs ; git diff --cached --name-only -- docs/specs ; git ls-files --others --exclude-standard -- docs/specs",
+      "details": [],
+      "note": "1 个规范目录（wf-ci-gate）· 解析 8 个任务块 · 命中 0 处"
+    },
+    {
+      "id": "pytest",
+      "status": "skip",
+      "evidence": "",
+      "details": [],
+      "note": "未指定 --pytest 目标（全量回归仍由 CI/人工门禁执行） · PASS 只表示「已执行的检查无失败」，不表示「全部检查都已执行」——本项未执行，须由调用方按证据缺失处理"
+    }
+  ],
+  "warnings": [
+    "未取到已配置密钥值（.env 不存在或无长度>=8 的受检变量）——仅执行环境文件路径检查与 scan_secrets 目标扫描，值比对未生效"
+  ]
+}
+```
+
+- §4 三项判据逐条指认（全部取自上面 JSON 原文）：
+  1. `whitespace == pass` —— `checks[0].status` 为 `pass`，note「共执行 3 次空白检查，均干净（变更 7 个文件）」，`evidence` 列出三条 `git diff --check` 命令。
+  2. `verdict != ERROR` 且 `exit_code != 2` —— 顶层 `verdict: "PASS"`、`exit_code: 0`；五条 note 均不含「门未执行：」前缀（该前缀只来自 `error_payload` `:582-594` 的 `fail_open` 路径），`warnings` 只有 1 条且是密钥值降级说明、不是「门未执行」。
+  3. `ruff` 的 note 以「变更中无 Python 文件」开头、`details: []` —— 即作用域 skip，**不是**「未找到 ruff（.venv/bin/ruff、PATH、python -m ruff 均不可用）」；配合上面 `ruff 0.17.4` 步骤日志，可确认 pin 已安装、skip 只因本 PR 变更集无 `.py`。
+- 另外两项的真实状态：`secrets` `skip`（note「无可用 `.env` 密钥值（/home/runner/work/…/.env），值比对未生效」，但 `evidence` 里有完整 `scan_secrets.py` 命令行，`secrets.log` 记录其退出码 0 与「受检文件 7 个」）；`pytest` `skip`（未传 `--pytest`，全量回归由 `backend-tests` 等既有 job 承担）。
+- `spec` 项在 runner 上真跑并 pass：note「1 个规范目录（wf-ci-gate）· 解析 8 个任务块 · 命中 0 处」，`spec.log` 末段为 `(无命中)`。
+- 如实记录的两条边界：
+  - 顶层 `head_sha` 是 PR 的 merge ref 提交 `b62cacdc730233ea23996e174be81129a2e4b420`（`gh api …/git/commits/b62cacdc…` 读回 parents 为 `02daa485c2a00d5d9d12bb380df70ffca5bb67bf` 与 `b6a3c974bffe866bb37bb78b6e3d3022eb652ceb`），不是分支头 `b6a3c974…`；GHA 的 PR checkout 本就是 `refs/pull/10/merge`。基线解析与变更集仍按 `origin/main` 的 merge-base 计算，不受影响。
+  - 本 run 只证明**绿路径接线正确**（job 跑到、基线解析成功、`--json`/`--evidence-dir` 落盘并被上传）。`BLOCK` 分支在 CI 上未被触发过，首个 `BLOCK` 实证要等下一个 `docs/specs/` 证据不合格或带尾随空白的 PR；本地已用「缺 `acceptance.md`」的对照复现过 `VERDICT: BLOCK`/exit 1（见 §3）。
+- 复跑核对：把 T-407/T-408 回填为 `done` 后本地再跑同一命令，`spec` 仍为 `pass`（`命中 0 处`）、`VERDICT: PASS`/exit 0 —— 说明「done + 真实长句证据」不会因 `is_placeholder`（`:431-437`：先剥 `` ` `` `*` `_` `>` `#`，<4 字符直接算占位，否则仅在 ≤40 字符时比对 `PLACEHOLDER_TOKENS`）被判红。
 
 ## 7. 已知限制与回滚交接（如实）
 
@@ -226,4 +299,4 @@ ruff 0.17.4
 2. **`secrets` 项在本 worktree 退化为路径检查**：本机无 `.env`，值比对未生效（CI runner 上同样无 `.env`，行为一致）。README §11 的「secrets 扫描未接 CI」结论**未被本 PR 推翻**。
 3. **`if: github.event_name == 'pull_request'` 的代价**：合并进 main 后不再有 gate run。这是刻意取舍（见 `design.md` §4），门禁语义本就属于 PR；不要「顺手」加 push 触发去换一个假绿。
 4. **回滚**：`git revert <本 PR 提交>` 单步撤销全部改动（CI 编排 + 依赖 + `.gitignore` + spec 目录），零数据动作。仅删 `ruff==0.17.4` 一行可单独退 pin；仅删 `reports/gate/` 一行可单独退忽略。
-5. **未验证**：GitHub Actions 上的真实执行（§6）、`$GITHUB_BASE_REF` 在 runner 上的实际展开、`fetch-depth: 0` 后 `origin/main` 远程跟踪名存在性 —— 三项均由 `design.md` §3 的克隆模拟推断，最终以首个 run 为准。
+5. **原「未验证」三项已在首个 run 中转为实证**（见 §6）：GitHub Actions 上 `workflow-gate` job 真实执行且 success；`$GITHUB_BASE_REF` 在 runner 上展开为 `main`，`--baseline "origin/$GITHUB_BASE_REF"` 解析出 `baseline_ref: origin/main`、`baseline_sha: 02daa485c2a00d5d9d12bb380df70ffca5bb67bf`（等于 `origin/main`，即真正的分叉点）；`fetch-depth: 0` 后 `origin/main` 远程跟踪名存在、`git merge-base` 成功，未出现坑 2 的 `VERDICT: ERROR`/exit 2。仍未验证的只剩 `BLOCK` 分支的 CI 实证与「含 `.py` 变更时 ruff 项真跑」，两者都超出本 PR 的允许文件集合。
