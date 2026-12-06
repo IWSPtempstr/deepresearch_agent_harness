@@ -6,6 +6,8 @@ from __future__ import annotations
 # 本文件保留类声明与导入路径；未拆出的方法：__init__, _attach_prefix_usage, _load_context, _safe_stage_after, _transition, _pause_at_safe_boundary, _assert_not_cancelled。
 import json
 from typing import Any, Callable
+from pydantic import ValidationError
+from deepresearch_agent.harness.brief_gate import planning_schema_error
 from deepresearch_agent.harness.budgets import BudgetLimits
 from deepresearch_agent.harness.checkpoints import CheckpointManager
 from deepresearch_agent.harness.contracts import ContractEvaluator, RunStatus, SourceMode, WorkflowMode
@@ -88,9 +90,13 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
         restored = await self.checkpoints.restore(run_id)
         config_snapshot = json.loads(run.config_snapshot_json or "{}")
         if restored is not None:
+            checkpoint_status = restored.status
             persisted_status = None if run.status == "pausing" else RunStatus(run.status)
             if persisted_status is RunStatus.INTERRUPTED:
-                restored.resume_from_status = self._safe_stage_after(restored.status)
+                restored.resume_from_status = (
+                    RunStatus.REPLANNING if restored.workflow_state.get("replan_pending")
+                    else self._safe_stage_after(restored.status)
+                )
                 # A step-driven loop may still have actions left: resuming must
                 # continue the loop instead of jumping straight to REPORTING.
                 if (
@@ -110,10 +116,24 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
                         restored.resume_from_status = RunStatus(target)
                     except ValueError:
                         pass
+            elif (
+                checkpoint_status is persisted_status
+                and (
+                    persisted_status is RunStatus.PLANNING
+                    or (persisted_status is RunStatus.REPLANNING
+                        and restored.workflow_state.get("replan_admitted") is True)
+                )
+            ):
+                # Stage-end planning checkpoint committed before transition/dispatch.
+                restored.status = RunStatus.INTERRUPTED
+                restored.resume_from_status = RunStatus.EXECUTING
             elif persisted_status is not None:
                 restored.status = persisted_status
+            if checkpoint_status in {RunStatus.PLANNING, RunStatus.REPLANNING, RunStatus.QUEUED, RunStatus.CONTEXT_BUILDING}:
+                restored.workflow_state["legacy_preexecution_checkpoint"] = True
             restored.cancellation_requested = bool(run.cancellation_requested)
-            restored.config_snapshot.update(config_snapshot)
+            # Only the Run row can author runtime policy and clarification state.
+            restored.config_snapshot = config_snapshot
             # S2：来源集合以 Run 行为权威；旧 checkpoint 无该字段时回退单通道。
             # checkpoint 的主通道与 Run 行不一致属于损坏/被篡改快照——大声失败，
             # 不静默改写来源（多来源冻结契约）。
@@ -129,7 +149,10 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
         message = await self.messages.get(run.trigger_message_id)
         if message is None:
             raise ValueError(f"Run {run_id} 的触发消息不存在")
-        limits = json.loads(run.budget_json or "{}") or {}
+        try:
+            limits = BudgetLimits.model_validate(json.loads(run.budget_json or "{}") or {})
+        except ValidationError as exc:
+            raise planning_schema_error(exc) from exc
         return RunContext(
             run_id=run.run_id, session_id=run.session_id, trigger_message_id=run.trigger_message_id,
             source_mode=SourceMode(run.source_mode), workflow_mode=WorkflowMode(run.workflow_mode),
@@ -140,7 +163,7 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
             ), original_query=message.content,
             config_snapshot=config_snapshot,
             model_snapshot=json.loads(run.model_snapshot_json or "{}"),
-            budget_limits=BudgetLimits.model_validate(limits),
+            budget_limits=limits,
             resume_from_status=(
                 RunStatus(config_snapshot.get("pause_resume_status", "queued"))
                 if run.status == "paused" else None

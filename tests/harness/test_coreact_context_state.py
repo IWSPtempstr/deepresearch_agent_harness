@@ -1,8 +1,7 @@
 """T-308: ContextState 可信度分层测试。"""
 from deepresearch_agent.harness.coreact_state import ContextState
-from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDriver
 
-from test_coreact_driver import FakeOrchestrator, ScriptedLLM, action, make_context, ready
+from test_coreact_driver import LoopTestDriver, FakeOrchestrator, ScriptedLLM, action, make_context, ready
 
 
 def test_context_state_updates_from_verdicts():
@@ -13,7 +12,7 @@ def test_context_state_updates_from_verdicts():
         ready(),
     ])
     orchestrator = FakeOrchestrator(llm, [(True, "完全无关的内容"), (True, "仍然无关的内容")])
-    driver = PlanExecuteReportDriver(context, orchestrator)
+    driver = LoopTestDriver(context, orchestrator)
     import asyncio
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
@@ -33,7 +32,7 @@ def test_context_state_trusted_on_pass():
     ])
     # plan_spec 的完成条件与证据文本对齐 → verdict.passed
     orchestrator = FakeOrchestrator(llm, [(True, "检索增强是一种技术路线，基础概念说明")])
-    driver = PlanExecuteReportDriver(context, orchestrator)
+    driver = LoopTestDriver(context, orchestrator)
     import asyncio
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
@@ -45,7 +44,7 @@ def test_context_state_trusted_on_pass():
 
 def test_context_state_survives_snapshot_roundtrip():
     context = make_context()
-    driver = PlanExecuteReportDriver(context, object())
+    driver = LoopTestDriver(context, object())
     from deepresearch_agent.harness.coreact_state import CoreActLoopState
 
     driver.coreact_loop = CoreActLoopState()
@@ -55,7 +54,7 @@ def test_context_state_survives_snapshot_roundtrip():
         updated_step=3,
     )
     snapshot = driver.snapshot()
-    restored = PlanExecuteReportDriver(
+    restored = LoopTestDriver(
         make_context(config_snapshot={"orchestration": "coreact_v1"}, workflow_state=snapshot),
         object(),
     )

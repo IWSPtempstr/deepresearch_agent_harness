@@ -2,9 +2,9 @@
 import pytest
 
 from deepresearch_agent.harness.contracts import RunStatus
-from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDriver
 
 from test_coreact_driver import (
+    LoopTestDriver,
     FakeOrchestrator,
     ScriptedLLM,
     action_by_id,
@@ -29,7 +29,7 @@ class TestParallelBatch:
             (True, "检索增强是一种技术路线，概念说明"),
             (True, "检索增强是一种技术路线，局限说明"),
         ])
-        driver = PlanExecuteReportDriver(make_context(), orchestrator)
+        driver = LoopTestDriver(make_context(), orchestrator)
         import asyncio
 
         asyncio.run(driver.plan())
@@ -56,7 +56,7 @@ class TestParallelBatch:
         ])
         orchestrator = FakeOrchestrator(llm, [(True, "检索增强是一种技术路线")])
         # 让 plan_2 的 query 与 plan_1 完全一致 → fillup 查重拒绝
-        driver = PlanExecuteReportDriver(make_context(), orchestrator)
+        driver = LoopTestDriver(make_context(), orchestrator)
 
         import asyncio
 
@@ -74,7 +74,7 @@ class TestParallelBatch:
                 return result
 
         dup_orchestrator = DupPlan(llm, [(True, "检索增强是一种技术路线")])
-        driver = PlanExecuteReportDriver(make_context(), dup_orchestrator)
+        driver = LoopTestDriver(make_context(), dup_orchestrator)
         asyncio.run(driver.plan())
         asyncio.run(driver.execute())
         # 只执行了主任务（补位因重复查询被拒）
@@ -92,7 +92,7 @@ class TestParallelBatch:
             (True, "检索增强是一种技术路线，概念说明"),
             (True, "检索增强是一种技术路线，局限说明"),
         ])
-        driver = PlanExecuteReportDriver(make_context(), orchestrator)
+        driver = LoopTestDriver(make_context(), orchestrator)
         import asyncio
 
         asyncio.run(driver.plan())
@@ -110,7 +110,7 @@ class TestPendingResumeControlFlow:
 
         llm = ScriptedLLM([ready("重放完成")])  # 恢复轮不调用；仅重放后的收尾 decide 用
         orchestrator = FakeOrchestrator(llm, [(True, "检索增强是一种技术路线，补充证据")])
-        driver = PlanExecuteReportDriver(make_context(), orchestrator)
+        driver = LoopTestDriver(make_context(), orchestrator)
 
         task = type("T", (), {
             "task_id": "plan_1", "task_type": "web_search", "source_mode": "web",

@@ -72,15 +72,19 @@ class CheckpointRepository:
         self.database = database
 
     async def save(self, run_id: str, stage: str, state: dict[str, Any]) -> CheckpointModel:
-        state_payload = {"schema_version": CHECKPOINT_SCHEMA_VERSION, **state}
+        async with self.database.transaction() as session:
+            return await self.save_in_transaction(session, run_id, stage, state)
+
+    @staticmethod
+    async def save_in_transaction(session, run_id: str, stage: str, state: dict[str, Any]) -> CheckpointModel:
+        state_payload = {**state, "schema_version": CHECKPOINT_SCHEMA_VERSION}
         serialized = json_text(state_payload)
         digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-        async with self.database.transaction() as session:
-            current = (await session.execute(select(func.max(CheckpointModel.version)).where(CheckpointModel.run_id == run_id))).scalar_one()
-            model = CheckpointModel(checkpoint_id=new_id("chk"), run_id=run_id, version=(current or 0) + 1, stage=stage, state_json=serialized, state_hash=digest, schema_version=CHECKPOINT_SCHEMA_VERSION, created_at=utc_now_iso())
-            session.add(model)
-            await session.flush()
-            return model
+        current = (await session.execute(select(func.max(CheckpointModel.version)).where(CheckpointModel.run_id == run_id))).scalar_one()
+        model = CheckpointModel(checkpoint_id=new_id("chk"), run_id=run_id, version=(current or 0) + 1, stage=stage, state_json=serialized, state_hash=digest, schema_version=CHECKPOINT_SCHEMA_VERSION, created_at=utc_now_iso())
+        session.add(model)
+        await session.flush()
+        return model
 
     async def latest(self, run_id: str) -> Optional[CheckpointModel]:
         async with self.database.sessions() as session:

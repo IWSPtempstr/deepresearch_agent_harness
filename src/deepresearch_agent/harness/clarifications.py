@@ -21,12 +21,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .errors import AppError, ErrorCode
+
 CLARIFICATION_SCHEMA_VERSION = 1
+MAX_CLARIFICATION_ROUNDS = 2
 MAX_QUESTIONS = 5
 MAX_QUESTION_CHARS = 500
 MAX_ANSWER_CHARS = 10_000
@@ -34,9 +39,16 @@ MAX_ANSWER_HISTORY = 16
 REQUEST_KEY = "clarification_request"
 ANSWERS_KEY = "clarifications"
 LEGACY_QUESTION_KEY = "clarification_question"
+STATE_KEY = "clarification_state"
+CLARIFICATION_KEYS = (STATE_KEY, REQUEST_KEY, ANSWERS_KEY, LEGACY_QUESTION_KEY)
 
 ClarificationStatus = Literal["pending", "answered"]
-ClarificationSource = Literal["context_builder", "brief", "manual"]
+ClarificationSource = Literal["context_builder", "brief", "manual", "brief_gate"]
+
+
+class ClarificationRejected(AppError):
+    def __init__(self, message: str):
+        super().__init__(ErrorCode.CONFIGURATION_INVALID, message)
 
 
 def _clean_text(value: Any) -> str:
@@ -158,11 +170,9 @@ def build_request(
     snapshot = config_snapshot if isinstance(config_snapshot, dict) else {}
     existing = _parse_request(snapshot.get(REQUEST_KEY))
     cleaned = ClarificationRequest(questions=questions, question_id="pending").questions
-    if existing is not None and existing.status == "pending" and existing.questions == cleaned:
+    if existing is not None and existing.status == "pending" and _normalized_questions(existing.questions) == _normalized_questions(cleaned):
         return existing  # 同一未回答请求：重复触发不推进版本
-    revision = 1 if existing is None else (
-        existing.revision + 1 if existing.status == "answered" else existing.revision
-    )
+    revision = 1 if existing is None else existing.revision + 1
     question_id = f"clar_{revision}_{_digest('|'.join(cleaned), length=8)}"
     return ClarificationRequest(
         question_id=question_id, questions=cleaned, revision=revision,
@@ -195,6 +205,81 @@ def parse_answers(config_snapshot: Any) -> list[ClarificationAnswer]:
         answers.append(answer)
     return answers
 
+
+
+def _normalize(text: str) -> str:
+    text = _clean_text(unicodedata.normalize("NFKC", text).lower())
+    start, end = 0, len(text)
+    while start < end and (text[start].isspace() or unicodedata.category(text[start]).startswith("P")):
+        start += 1
+    while end > start and (text[end - 1].isspace() or unicodedata.category(text[end - 1]).startswith("P")):
+        end -= 1
+    return text[start:end]
+
+
+def _normalized_questions(questions: list[str]) -> list[str]:
+    return sorted({normalized for q in questions if (normalized := _normalize(q))})
+
+
+def _fingerprint(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
+
+
+def clarification_state(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Project authoritative question/answer history without timestamps or revisions."""
+    previous = snapshot.get(STATE_KEY, {})
+    if not isinstance(previous, dict):
+        raise ClarificationRejected("澄清状态结构无效")
+    answers = parse_answers(snapshot)
+    request = request_from_config(snapshot)
+    pending = _fingerprint(_normalized_questions(request.questions)) if request and request.status == "pending" else None
+    sets, qa = set(), set()
+    for answer in answers:
+        questions = answer.questions or (
+            request.questions if request and request.answer_id == answer.clarification_id else []
+        )
+        normalized = _normalized_questions(questions)
+        if normalized:
+            sets.add(tuple(normalized))
+        qa.add(_fingerprint([normalized, _normalize(answer.content)]))
+    answered = [list(questions) for questions in sorted(sets)]
+    rounds = previous.get("asked_rounds", min(MAX_CLARIFICATION_ROUNDS, len(answers) + bool(pending)))
+    seen = previous.get("seen_question_fingerprints", [])
+    if type(rounds) is not int or not 0 <= rounds <= MAX_CLARIFICATION_ROUNDS:
+        raise ClarificationRejected("澄清轮次无效")
+    if not isinstance(seen, list) or not all(isinstance(item, str) for item in seen):
+        raise ClarificationRejected("澄清指纹结构无效")
+    return {
+        "asked_rounds": rounds,
+        "pending_fingerprint": pending,
+        "seen_question_fingerprints": sorted(set(seen) | {_fingerprint(q) for q in answered} | ({pending} if pending else set())),
+        "answered_question_sets": answered,
+        "answered_qa_fingerprints": sorted(qa),
+    }
+
+
+def prepare_clarification_request(snapshot: dict[str, Any], proposed: ClarificationRequest) -> ClarificationRequest:
+    """Validate and consume a round in the copy written by the fenced transaction."""
+    state = clarification_state(snapshot)
+    questions = _normalized_questions(proposed.questions)
+    if not questions:
+        raise ClarificationRejected("澄清问题没有有效语义")
+    fingerprint = _fingerprint(questions)
+    existing = pending_request(snapshot)
+    if existing is not None and fingerprint == state["pending_fingerprint"]:
+        snapshot[STATE_KEY] = state
+        store_request(snapshot, existing)
+        return existing
+    answered = {q for group in state["answered_question_sets"] for q in group}
+    if set(questions) <= answered or state["asked_rounds"] >= MAX_CLARIFICATION_ROUNDS:
+        raise ClarificationRejected("澄清问题已回答或已用完两轮澄清")
+    request = build_request(snapshot, questions=proposed.questions, source=proposed.source, now=proposed.asked_at)
+    store_request(snapshot, request)
+    state["asked_rounds"] += 1
+    state["pending_fingerprint"] = fingerprint
+    state["seen_question_fingerprints"] = sorted(set(state["seen_question_fingerprints"]) | {fingerprint})
+    snapshot[STATE_KEY] = state
+    return request
 
 def has_answers(config_snapshot: Any) -> bool:
     return bool(parse_answers(config_snapshot))
@@ -258,9 +343,11 @@ def apply_answer(
             return "conflict", snapshot
         return "duplicate", snapshot
 
-    request = _parse_request(snapshot.get(REQUEST_KEY))
+    request = request_from_config(snapshot)
     if request is not None and question_id and question_id != request.question_id:
         return "question_mismatch", snapshot
+    # For legacy requests without a counter, infer it before clearing pending.
+    state = clarification_state(snapshot)
     answer = ClarificationAnswer(
         clarification_id=clarification_id, content=content,
         question_id=request.question_id if request is not None else question_id,
@@ -275,6 +362,8 @@ def apply_answer(
             "status": "answered", "answered_at": created_at, "answer_id": clarification_id,
         })
         snapshot[REQUEST_KEY] = answered.model_dump(mode="json")
+    snapshot[STATE_KEY] = state
+    snapshot[STATE_KEY] = clarification_state(snapshot)
     return "recorded", snapshot
 
 

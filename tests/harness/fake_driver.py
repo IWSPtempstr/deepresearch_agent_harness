@@ -5,6 +5,8 @@ from deepresearch_agent.agents.multi_agent.core.retrieval_result import Retrieva
 
 
 class CompletedFakeDriver:
+    requires_brief_gate = False
+
     def __init__(self, context, events=None):
         self.context = context
         self.mode = context.source_mode.value

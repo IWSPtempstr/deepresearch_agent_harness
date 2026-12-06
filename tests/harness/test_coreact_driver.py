@@ -21,6 +21,12 @@ class Content:
         self.content = content
 
 
+class LoopTestDriver(PlanExecuteReportDriver):
+    """Step-loop unit tests do not model planning admission."""
+
+    requires_brief_gate = False
+
+
 class ScriptedLLM:
     def __init__(self, answers):
         self.answers = list(answers)
@@ -161,7 +167,7 @@ class FakeOrchestrator:
 def test_coreact_uses_observation_to_choose_next_action():
     llm = ScriptedLLM([action("检索增强生成 基础论文"), action("检索增强生成 局限与评测"), ready()])
     orchestrator = FakeOrchestrator(llm, [(True, "检索增强是一种技术路线；基础论文摘要"), (True, "检索增强是一种技术路线；局限与评测结果")])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
 
     import asyncio
     asyncio.run(driver.plan())
@@ -184,7 +190,7 @@ def test_coreact_retries_failed_step_once_with_targeted_feedback():
         ready(),
     ])
     orchestrator = FakeOrchestrator(llm, [(True, "无关结果"), (True, "检索增强是一种技术路线，定义说明")])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
 
     import asyncio
     asyncio.run(driver.plan())
@@ -203,7 +209,7 @@ def test_coreact_retries_failed_step_once_with_targeted_feedback():
 def test_coreact_no_candidates_stops_at_controller_without_claiming_completion():
     llm = ScriptedLLM([ready("初始计划无可执行任务")])
     orchestrator = FakeOrchestrator(llm, [])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     import asyncio
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
@@ -219,7 +225,7 @@ def test_coreact_retry_failure_is_persisted_to_next_decision_context():
         ready("最多尝试两次，进入报告"),
     ])
     orchestrator = FakeOrchestrator(llm, [(True, "无关结果 A"), (True, "仍无关结果 B")])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     import asyncio
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
@@ -235,7 +241,7 @@ def test_retry_same_query_is_rejected_before_second_external_call():
         ready("达到无进展限制"),
     ])
     orchestrator = FakeOrchestrator(llm, [(True, "无关结果")])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     import asyncio
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
@@ -252,7 +258,7 @@ def test_retry_decision_counts_against_total_decision_limit():
     ctx = make_context()
     ctx.budget_limits.max_plan_tasks = 1  # max_decisions = max(2, 2*1)=2
     orchestrator = FakeOrchestrator(llm, [(True, "无关 A"), (True, "无关 B")])
-    driver = PlanExecuteReportDriver(ctx, orchestrator)
+    driver = LoopTestDriver(ctx, orchestrator)
     import asyncio
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())

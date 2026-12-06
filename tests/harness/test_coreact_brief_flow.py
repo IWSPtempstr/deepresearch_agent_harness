@@ -9,6 +9,7 @@ from deepresearch_agent.agents.multi_agent.core.state import PlanExecuteState
 from deepresearch_agent.agents.multi_agent.integration.multi_agent_factory import MultiAgentFactory
 from deepresearch_agent.agents.multi_agent.planner.brief_builder import BriefBuilder, BriefBuilderConfig
 from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDriver
+from deepresearch_agent.harness.brief_gate import evaluate_brief_gate
 from deepresearch_agent.harness.research_brief import canonical_role_models
 
 from test_coreact_driver import ScriptedLLM, action, make_context, ready
@@ -213,6 +214,8 @@ def test_coreact_flow_with_brief_builder_has_no_reflection_dispatch():
     orchestrator = BriefBackedOrchestrator(llm, ["检索增强技术是一种结合检索与生成的技术路线"])
     driver = PlanExecuteReportDriver(make_context(), orchestrator)
     asyncio.run(driver.plan())
+    driver.context.plan_version += 1
+    driver.brief_gate = evaluate_brief_gate(driver.context, driver)
     asyncio.run(driver.execute())
 
     assert driver.coreact_loop.done
@@ -248,6 +251,8 @@ def test_evidence_gap_replan_reenters_controller_loop():
 
     # 补充候选经 controller 决策实际可派发（admission/去重不拒）：
     # 首个决策即选中补充检索动作并真实执行
+    driver.context.plan_version += 1
+    driver.brief_gate = evaluate_brief_gate(driver.context, driver)
     asyncio.run(driver.execute())
     assert orchestrator.executed == ["web_search"]
     assert "补充证据" in orchestrator.dispatched_queries[-1]
@@ -266,6 +271,8 @@ def test_budget_fallback_report_via_coreact_rubrics():
     )
     driver = PlanExecuteReportDriver(context, orchestrator)
     asyncio.run(driver.plan())
+    driver.context.plan_version += 1
+    driver.brief_gate = evaluate_brief_gate(driver.context, driver)
     asyncio.run(driver.execute())
     # 执行后耗尽预算余量（模拟长 Run 尾部）→ reserved budget fallback 命中
     context.budget_usage.llm_tokens = (

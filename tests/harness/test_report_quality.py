@@ -15,7 +15,7 @@ from deepresearch_agent.harness.quality_assessment import (
     assess_report_quality,
 )
 
-from test_coreact_driver import FakeOrchestrator, ScriptedLLM, action, make_context, ready
+from test_coreact_driver import FakeOrchestrator, LoopTestDriver, ScriptedLLM, action, make_context, ready
 
 
 def dimensions_payload(status="pass", extra=None):
@@ -123,9 +123,7 @@ def test_pre_and_post_verdicts_share_rubric_hash(monkeypatch):
         ready(),
     ])
     orchestrator = FakeOrchestrator(llm, [(True, "检索增强是一种技术路线，基础说明")])
-    driver = __import__(
-        "deepresearch_agent.harness.drivers_plan_execute", fromlist=["PlanExecuteReportDriver"]
-    ).PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
 
@@ -157,9 +155,7 @@ def test_failed_attempt_history_retained_with_hash(monkeypatch):
         (True, "完全无关的内容"),
         (True, "检索增强是一种技术路线，修正说明"),
     ])
-    driver = __import__(
-        "deepresearch_agent.harness.drivers_plan_execute", fromlist=["PlanExecuteReportDriver"]
-    ).PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
 

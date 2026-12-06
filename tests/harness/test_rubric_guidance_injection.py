@@ -11,16 +11,16 @@ import json
 from deepresearch_agent.harness.action_models import canonical_sha256
 from deepresearch_agent.harness.action_runner import BatchAction
 from deepresearch_agent.harness.contracts import SourceMode
-from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDriver
 from deepresearch_agent.harness.pre_action_advisor import PreActionAdvisor, task_rubric_from_action_rubric
 
 from test_coreact_driver import (
+    LoopTestDriver,
     FakeOrchestrator, ScriptedLLM, action, action_by_id, make_context, ready,
 )
 
 
 def run_driver(orchestrator, llm, **context_overrides):
-    driver = PlanExecuteReportDriver(make_context(**context_overrides), orchestrator)
+    driver = LoopTestDriver(make_context(**context_overrides), orchestrator)
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
     return driver
@@ -445,7 +445,7 @@ def test_accepted_revision_transfers_reservation_and_completes(monkeypatch):
     ])
     orchestrator = FakeOrchestrator(llm, [(True, "检索增强是一种技术路线，修正说明")])
     context = make_context(budget_limits=BudgetLimits(max_tool_calls=1))
-    driver = PlanExecuteReportDriver(context, orchestrator)
+    driver = LoopTestDriver(context, orchestrator)
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
 
@@ -565,7 +565,7 @@ def test_crash_recovery_restores_guidance_and_pre_verdict():
         return result.success, result.error, result.record
 
     orchestrator.execute_action = execute_action
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     driver.coreact_loop = CoreActLoopState(
         phase="act",
         pending_action=PendingAction(
@@ -679,7 +679,7 @@ def test_gate_recomputes_permission_and_charges_shared_budget():
     guidance = _guidance()
     llm = ScriptedLLM([])
     orchestrator = FakeOrchestrator(llm, [])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     driver._action_runner = ActionRunner(
         execute_action=lambda state, task: (True, None, None),
         max_parallel=2, max_concurrency=2, allowed_tools={"web_search"},
@@ -759,7 +759,7 @@ def test_retry_intent_persists_guidance_and_pre_verdict():
     guidance = _guidance("rubric_retry")
     llm = ScriptedLLM([action("检索增强 修正后查询")])
     orchestrator = FakeOrchestrator(llm, [])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     driver.coreact_loop = CoreActLoopState(phase="act")
     task = TaskNode(task_id="plan_1", task_type="web_search", source_mode="web",
                     description="原查询", parameters={"query": "原查询"})

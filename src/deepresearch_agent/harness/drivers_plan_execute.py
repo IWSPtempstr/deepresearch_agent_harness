@@ -2,19 +2,22 @@
 # 本文件保留类声明与导入路径；未拆出的方法：__init__, _restore, plan, execute。
 import asyncio
 from datetime import datetime, timezone
-from typing import Any
+from functools import cached_property
+from typing import Any, ClassVar
 from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionRecord
 from deepresearch_agent.agents.multi_agent.core.plan_spec import PlanSpec
 from deepresearch_agent.agents.multi_agent.core.retrieval_result import RetrievalResult
 from deepresearch_agent.agents.multi_agent.core.state import PlanExecuteState
 from deepresearch_agent.agents.multi_agent.orchestrator import MultiAgentOrchestrator
-from deepresearch_agent.harness.clarifications import build_request, parse_answers, store_request
+from deepresearch_agent.harness.brief_gate import guard_execution, guard_replanning, read_brief
+from deepresearch_agent.harness.contracts import RunStatus
+from deepresearch_agent.harness.clarifications import CLARIFICATION_KEYS, build_request, parse_answers, store_request
 from deepresearch_agent.harness.coreact_controller import CoreActController
 from deepresearch_agent.harness.coreact_state import (
     CoreActLoopState,
     loop_state_from_workflow_state,
 )
-from deepresearch_agent.harness.errors import NeedsUserInput
+from deepresearch_agent.harness.errors import AppError, ErrorCode, NeedsUserInput
 from deepresearch_agent.agents.multi_agent.planner.result import PlannerResult
 from deepresearch_agent.agents.multi_agent.reporter.base_reporter import ReportResult
 from deepresearch_agent.evolution.skill_compiler import compile_runtime_policy, policy_prompt
@@ -29,6 +32,7 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
     """plan_execute_report 外壳；按 Run 戳记分派 staged_v1 或 coreact_v1。"""
 
     supports_step_commit = True
+    requires_brief_gate: ClassVar[bool] = True
 
     def __init__(self, context: RunContext, orchestrator: MultiAgentOrchestrator, *, events=None):
         self.context = context
@@ -38,7 +42,6 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
         # 的恢复在 _restore 中显式拒绝并列入人工处理，不启动旧引擎）。
         self.orchestration = str((context.config_snapshot or {}).get("orchestration") or "coreact_v1")
         self.coreact_loop: CoreActLoopState | None = None
-        self._coreact_controller = CoreActController(llm=getattr(orchestrator, "controller_model", None))
         # Harness 注入；直接实例化 driver 的旧测试/离线工具无需提供
         self.step_commit = None
         # 步间暂停/租约探测（由 runtime 注入）；返回 True 时在动作边界处理
@@ -66,6 +69,7 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
         )
         self.planner_result: PlannerResult | None = None
         self.report_result: ReportResult | None = None
+        self.brief_gate: Any = None
         self._repair_pending = False
         self._restore(context.workflow_state)
         # S2：checkpoint 可能携带旧的/被扩展的来源集合；Run 行 config 是唯一权威。
@@ -82,10 +86,14 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
             ],
         }
 
+    @cached_property
+    def _coreact_controller(self) -> CoreActController:
+        return CoreActController(llm=getattr(self.orchestrator, "controller_model", None))
+
     @staticmethod
     def _apply_frozen_runtime_keys(snapshot: dict[str, Any], config_snapshot: dict[str, Any]) -> None:
         """来源集合/可用 API 只认 Run 行快照；缺失时移除，防止 checkpoint 扩权。"""
-        for key in ("sources", "web_apis"):
+        for key in ("sources", "web_apis", "brief_gate_policy_version", "brief_gate_required", *CLARIFICATION_KEYS):
             if key in config_snapshot:
                 snapshot[key] = config_snapshot[key]
             else:
@@ -96,6 +104,7 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
             return
         # 快照戳记权威：缺失/旧值 = 旧 staged 快照（引擎已删除 → 恢复时显式拒绝）
         self.orchestration = str(payload.get("orchestration") or "staged_v1")
+        self.brief_gate = payload.get("brief_gate")
         raw_state = payload.get("state")
         if raw_state:
             self.state = PlanExecuteState.model_validate(raw_state)
@@ -121,6 +130,13 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
         self.coreact_loop = loop_state_from_workflow_state({"coreact": payload.get("coreact")})
 
     async def plan(self, failures: list[str] | None = None) -> None:
+        if self.requires_brief_gate and (self.context.status is RunStatus.REPLANNING or failures):
+            guard_replanning(self.context, self)
+        self.brief_gate = None
+        if self.requires_brief_gate and "research_brief" in self.state.context_snapshot:
+            # The planner may tolerate a malformed previous Brief; gated runs must not.
+            if read_brief(self).effective_sources != self.context.effective_sources:
+                raise AppError(ErrorCode.SOURCE_POLICY_VIOLATION, "Brief Gate：旧研究需求与冻结来源不一致")
         self.planner_result = await asyncio.to_thread(
             self.orchestrator.plan, self.state, assumptions=failures or None,
         )
@@ -137,29 +153,21 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
                 )
                 store_request(self.context.config_snapshot, request)
                 raise NeedsUserInput("needs_user_input")
-            raise RuntimeError("Planner 未生成可执行 PlanSpec")
+            raise AppError(ErrorCode.CONFIGURATION_INVALID, "Planner 未生成可执行 PlanSpec")
         # T-408：唯一 coreact 路径（orchestration != coreact_v1 的存量快照在
         # _restore 标记，execute 时显式拒绝）。
-        self.state.plan = self.planner_result.plan_spec
+        self.state.plan = self.planner_result.plan_spec.model_copy(deep=True)
         if self.coreact_loop is None or self.coreact_loop.done:
             self.coreact_loop = CoreActLoopState()
         if failures:
             self.coreact_loop.phase = "decide"
             self.coreact_loop.pending_action = None
+            self.coreact_loop.pending_batch = []
             self.coreact_loop.done = False
             self.coreact_loop.stop_reason = None
 
     async def execute(self) -> None:
+        guard_execution(self.context, self)
         if self.planner_result is None:
             raise RuntimeError("缺少 PlannerResult")
-        if self.orchestration != "coreact_v1":
-            # T-408：staged 引擎已删除——存量 staged 活动快照显式拒绝
-            # （人工处理清单），不静默换引擎、不清空重跑。
-            from deepresearch_agent.harness.errors import AppError, ErrorCode
-
-            raise AppError(
-                ErrorCode.LEGACY_WORKFLOW_UNSUPPORTED,
-                f"Run {self.context.run_id} 为旧 staged_v1 编排快照（活动状态）；"
-                "staged 引擎已退役，请人工处理（转换工具 convert_legacy_checkpoints.py / 重建），不自动续跑",
-            )
         await self._execute_coreact_loop()

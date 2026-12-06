@@ -17,7 +17,8 @@ from deepresearch_agent.agents.multi_agent.core.execution_record import Executio
 from deepresearch_agent.agents.multi_agent.core.retrieval_result import RetrievalMetadata, RetrievalResult
 from deepresearch_agent.harness import RunStatus, SourceMode, WorkflowMode
 from deepresearch_agent.harness.budgets import BudgetLimits
-from deepresearch_agent.harness.errors import AppError, ErrorCode
+from deepresearch_agent.harness.errors import AppError, ErrorCode, NeedsUserInput
+from deepresearch_agent.harness.clarifications import build_request, store_request
 from deepresearch_agent.observability import RUN_TOTAL
 from deepresearch_agent.harness.runtime import HarnessRuntime
 from deepresearch_agent.harness.run_context import RunContext
@@ -269,7 +270,15 @@ async def test_needs_user_input_routes_by_exception_type_not_message(database, t
     class ClarificationDriver(CompletedFakeDriver):
         async def plan(self, failures=None):
             # 文案故意与历史魔法串不同：字符串比对的旧实现会把它误判为 FAILED。
-            # 澄清发生在规划期（状态机只允许 planning → needs_user_input）
+            # 澄清发生在规划期（状态机只允许 planning → needs_user_input）。
+            # 先写入真实结构化请求，Runtime 才能提交统一的原子等待事务。
+            request = build_request(
+                self.context.config_snapshot,
+                questions=["请澄清研究对象后重试"],
+                source="brief",
+                now="2026-12-06T00:00:00Z",
+            )
+            store_request(self.context.config_snapshot, request)
             raise NeedsUserInput("请澄清研究对象后重试")
 
     runtime = build_runtime(database, tmp_path, lambda context, events=None: ClarificationDriver(context, events=events), lease_seconds=5)

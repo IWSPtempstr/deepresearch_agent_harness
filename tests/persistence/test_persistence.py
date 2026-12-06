@@ -1,4 +1,5 @@
 import hashlib
+import json
 
 import pytest
 import pytest_asyncio
@@ -93,3 +94,28 @@ def test_trajectory_export_redacts_secret_keys_and_values(tmp_path):
     assert "secret" not in exported
     assert "abcdefghijklmnop" not in exported
     assert exported.count("[REDACTED]") == 2
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_bg08_repository_overrides_client_gate_downgrade(database, atomic):
+    session = await SessionRepository(database).create(SessionCreate(title="BG-08"))
+    message = MessageCreate(session_id=session.session_id, role="user", content="A study")
+    runs = RunRepository(database)
+    if not atomic:
+        persisted_message, _ = await MessageRepository(database).append(message)
+    downgrade = {"brief_gate_policy_version": 0, "brief_gate_required": False}
+    create = RunCreate(
+        session_id=session.session_id,
+        trigger_message_id="atomic" if atomic else persisted_message.message_id,
+        source_mode=SourceMode.WEB, workflow_mode=WorkflowMode.PLAN_EXECUTE_REPORT,
+        config_snapshot=downgrade,
+    )
+    if atomic:
+        _, run, _ = await runs.create_for_user_message(message, create)
+    else:
+        run = await runs.create(create)
+    row = await runs.get(run.run_id)
+    assert json.loads(row.config_snapshot_json) == {
+        "brief_gate_policy_version": 1, "brief_gate_required": True,
+    }
+    assert create.config_snapshot == downgrade

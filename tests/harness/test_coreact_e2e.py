@@ -32,6 +32,7 @@ from deepresearch_agent.agents.multi_agent.reporter.report_schemas import (
 from deepresearch_agent.harness.budgets import BudgetLimits
 from deepresearch_agent.harness.contracts import SourceMode, WorkflowMode
 from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDriver
+from deepresearch_agent.harness.research_brief import BudgetPolicy, ResearchBrief
 from deepresearch_agent.persistence import Database
 from deepresearch_agent.persistence.artifact_store import ArtifactStore
 from deepresearch_agent.persistence.models import PlanModel, TaskModel, ToolCallModel
@@ -111,6 +112,12 @@ class FakeOrchestrator:
                 min_evidence_count=1, completion_conditions=["检索增强"],
             ),
         )
+        state.context_snapshot["research_brief"] = ResearchBrief(
+            brief_id=f"brief_{state.run_id}", goal=plan.problem_statement.original_query,
+            questions=[{"question_id": "q1", "text": plan.problem_statement.original_query}],
+            allowed_sources=["web"],
+            budget_policy=BudgetPolicy.from_budget_limits(state.budget_state["limits"]),
+        ).model_dump(mode="json")
         state.plan = plan
         return PlannerResult(
             plan_spec=plan,

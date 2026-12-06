@@ -2,23 +2,28 @@
 # 本文件保留类声明与导入路径；未拆出的方法：execute_run, _execute_run_inner, _run_with_heartbeat。
 import asyncio
 import inspect
-import logging
 import time
 import uuid
 from typing import Any
+
+from pydantic import ValidationError
+
+from deepresearch_agent.harness.brief_gate import (
+    evaluate_brief_gate, guard_execution, guard_replanning, planning_schema_error, requires_gate,
+)
 from deepresearch_agent.harness.budgets import BudgetExceeded, BudgetManager
+from deepresearch_agent.harness.clarifications import ClarificationRejected
 from deepresearch_agent.harness.contracts import RunStatus, SourceMode
 from deepresearch_agent.harness.coreact_state import CoreActPaused
 from deepresearch_agent.harness.errors import AppError, ErrorCode, NeedsUserInput, RunCancelled, RunLeaseLost
 from deepresearch_agent.harness.recovery import classify_exception, classify_verification_failures
 from deepresearch_agent.harness.run_context import RunContext
+from deepresearch_agent.harness.research_brief import UnknownSchemaVersion
 from deepresearch_agent.config.settings import REPORT_RESERVED_TOKENS, VERIFICATION_RESERVED_TOKENS
 from deepresearch_agent.models.prefix_cache import set_current_run
 from deepresearch_agent.harness.report_safety import sanitize_report
 
 from deepresearch_agent.harness.runtime_step_hooks import RuntimeStepHooksMixin
-
-logger = logging.getLogger(__name__)
 
 class RuntimeExecutionMixin(RuntimeStepHooksMixin):
 
@@ -54,10 +59,16 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
             # 其他实例持有未过期租约：对调用方是可重试的暂时性冲突
             raise AppError(ErrorCode.LEASE_UNAVAILABLE, f"Run {run_id} 已由其他 Runtime 执行", retryable=True)
         context: RunContext | None = None
+        driver = None
         recovery_target: RunStatus | None = None
         set_current_run(run_id)
         try:
             context = await self._load_context(run_id)
+            if self.state_machine.is_terminal(context.status):
+                return context
+            if context.status is RunStatus.NEEDS_USER_INPUT:
+                await self._assert_not_cancelled(context)
+                return context
             # BC-02：paused 只允许由显式 resume 恢复。队列的重复唤醒信号
             # （pause 前后各一次投递）不得把仍暂停的 Run 自动跑完。
             resumed_from_pause = context.status is RunStatus.PAUSED
@@ -100,9 +111,12 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                     })
                 else:
                     context.resolved_query = context.resolved_query or context.original_query
-            driver = self.workflow_factory(context, self.events)
-            if inspect.isawaitable(driver):
-                driver = await driver
+            try:
+                driver = self.workflow_factory(context, self.events)
+                if inspect.isawaitable(driver):
+                    driver = await driver
+            except (ValidationError, UnknownSchemaVersion) as exc:
+                raise planning_schema_error(exc) from exc
             if context.status is RunStatus.CONTEXT_BUILDING:
                 context.workflow_state = driver.snapshot()
                 await self.checkpoints.save(context, "context_building")
@@ -132,7 +146,8 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
             # in order, but a process can stop between those commits. Replaying
             # these idempotent persistence steps reconstructs missing rows from
             # the driver snapshot without repeating an external tool/LLM call.
-            if recovery_target in {RunStatus.EXECUTING, RunStatus.REPORTING, RunStatus.VERIFYING}:
+            if recovery_target in {RunStatus.EXECUTING, RunStatus.RETRYING, RunStatus.REPORTING, RunStatus.VERIFYING}:
+                guard_execution(context, driver)
                 await self._persist_plan(context, driver)
             if recovery_target in {RunStatus.REPORTING, RunStatus.VERIFYING}:
                 await self._persist_execution(context, driver, budget)
@@ -154,9 +169,27 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
 
                 if context.status in {RunStatus.PLANNING, RunStatus.REPLANNING}:
                     failures = list(context.workflow_state.get("verification_failures", []))
-                    await self._run_with_heartbeat(context, budget, driver.plan(failures or None), owner=owner)
-                    context.plan_version += 1
+                    gated = requires_gate(driver)
+                    try:
+                        if gated and context.status is RunStatus.REPLANNING:
+                            guard_replanning(context, driver)
+                        await self._run_with_heartbeat(context, budget, driver.plan(failures or None), owner=owner)
+                        context.plan_version += 1
+                        if gated:
+                            driver.brief_gate = evaluate_brief_gate(context, driver)
+                    except (ValidationError, UnknownSchemaVersion) as exc:
+                        if not gated:
+                            raise
+                        error = planning_schema_error(exc)
+                        await self._publish_gate_failure(context, error)
+                        raise error from exc
+                    except AppError as exc:
+                        if gated and exc.code in {ErrorCode.CONFIGURATION_INVALID, ErrorCode.SOURCE_POLICY_VIOLATION}:
+                            await self._publish_gate_failure(context, exc)
+                        raise
                     context.workflow_state = driver.snapshot()
+                    if gated and context.status is RunStatus.REPLANNING:
+                        context.workflow_state["replan_admitted"] = True
                     plan_extra: dict[str, Any] = {}
                     plan_record = driver.plan_record()
                     if plan_record is not None:
@@ -172,10 +205,16 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                         }
                     await self._persist_plan(context, driver)
                     await self.checkpoints.save(context, context.status.value)
-                    await self.events.publish(run_id, "plan.revised" if failures else "plan.created", stage=context.status.value, payload={"plan_version": context.plan_version, **plan_extra})
+                    if gated:
+                        await self.events.publish(run_id, "brief_gate.evaluated", stage=context.status.value, payload={
+                            "decision": "pass", "plan_generation": context.plan_version,
+                            "gate_version": driver.brief_gate["gate_version"],
+                        })
+                    await self.events.publish(run_id, "plan.revised" if context.status is RunStatus.REPLANNING else "plan.created", stage=context.status.value, payload={"plan_version": context.plan_version, **plan_extra})
                     await self._transition(context, RunStatus.EXECUTING)
 
                 elif context.status in {RunStatus.EXECUTING, RunStatus.RETRYING}:
+                    guard_execution(context, driver)
                     await self._assert_not_cancelled(context)
                     try:
                         await self._run_with_heartbeat(context, budget, driver.execute(), owner=owner)
@@ -230,6 +269,7 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                                     "failures": failures,
                                 },
                             )
+                            context.workflow_state["replan_pending"] = True
                             await self.checkpoints.save(context, "replanning")
                             continue
 
@@ -417,6 +457,9 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                                 "max_attempts": budget.limits.max_replans, "failures": verdict.failures,
                             },
                         )
+                        if requires_gate(driver):
+                            context.workflow_state["replan_pending"] = True
+                            await self.checkpoints.save(context, "replanning")
                     else:
                         await self._transition(context, RunStatus.FAILED, event_type="run.failed", error_message=f"Completion Contract 未通过: {', '.join(verdict.failures)}")
 
@@ -447,6 +490,14 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
             await self._transition(context, RunStatus.BUDGET_EXHAUSTED, event_type="run.budget_exhausted", error_code="BUDGET_EXHAUSTED", error_message=str(exc))
             await self.checkpoints.save(context, "budget_exhausted")
             return context
+        except NeedsUserInput as exc:
+            if context is None:
+                raise
+            try:
+                await self._commit_clarification_wait(context, driver, owner=owner, message=str(exc))
+            except ClarificationRejected as rejected:
+                await self._fail_run(context, rejected)
+            return context
         except RunLeaseLost:
             # 租约被抢占：Run 的状态机由接管者驱动，本地不做任何状态转换或
             # checkpoint 写入，否则会与接管者双写互相覆盖
@@ -459,22 +510,15 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                 # 直接落库失败并上抛原始异常——不再经 _load_context 二次抛出
                 # 掩盖第一现场，也不用 assert 的 AssertionError 取而代之
                 try:
-                    await self.runs.update_status(run_id, status="failed", error_code=type(exc).__name__, error_message=str(exc))
+                    error_code = exc.code.value if isinstance(exc, AppError) else type(exc).__name__
+                    await self.runs.update_status(run_id, status="failed", error_code=error_code, error_message=str(exc))
                 except Exception:
                     # 落库尽力而为：失败本就可能源自持久层故障，落库的二次异常
                     # 不得取代第一现场上抛
                     pass
                 raise
             if not self.state_machine.is_terminal(context.status):
-                if isinstance(exc, NeedsUserInput):
-                    await self._persist_clarification_request(context)
-                    await self._transition(context, RunStatus.NEEDS_USER_INPUT, event_type="run.needs_user_input", error_message=str(exc))
-                else:
-                    # T-407：AppError 携带业务错误码（如 LEGACY_WORKFLOW_UNSUPPORTED），
-                    # 不退化成类名——人工处理清单按错误码筛选。
-                    error_code = exc.code.value if isinstance(exc, AppError) else type(exc).__name__
-                    await self._transition(context, RunStatus.FAILED, event_type="run.failed", error_code=error_code, error_message=str(exc))
-                await self.checkpoints.save(context, context.status.value)
+                await self._fail_run(context, exc)
             return context
         finally:
             set_current_run(None)
@@ -494,23 +538,15 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                 except Exception:  # noqa: BLE001 —— 事件尽力而为，状态已落库
                     pass
 
-    async def _persist_clarification_request(self, context: RunContext) -> None:
-        """BC-01：把实际问题写入 Run 行（API/前端据此展示，不依赖 checkpoint）。
+    async def _publish_gate_failure(self, context: RunContext, error: AppError) -> None:
+        await self.events.publish(context.run_id, "brief_gate.evaluated", stage=context.status.value, payload={
+            "decision": "fail", "plan_generation": context.plan_version, "error_code": error.code.value,
+        })
 
-        旧 builder 只写 ``clarification_question`` 时，``request_from_config``
-        生成兼容请求；落库失败不改变 NEEDS_USER_INPUT 语义（尽力而为）。
-        """
-        from deepresearch_agent.harness.clarifications import request_from_config, store_request
-
-        request = request_from_config(context.config_snapshot)
-        if request is None:
-            return
-        store_request(context.config_snapshot, request)
-        try:
-            await self.runs.set_clarification_request(context.run_id, request.model_dump(mode="json"))
-        except Exception as exc:  # noqa: BLE001 —— 展示信息落库失败不得掩盖澄清状态
-            # 状态仍进入 NEEDS_USER_INPUT；保留日志便于排查（不向用户伪造问题）
-            logger.warning("澄清请求落库失败（Run 仍进入 needs_user_input）: %s", exc)
+    async def _fail_run(self, context: RunContext, exc: Exception) -> None:
+        code = exc.code.value if isinstance(exc, AppError) else type(exc).__name__
+        await self._transition(context, RunStatus.FAILED, event_type="run.failed", error_code=code, error_message=str(exc))
+        await self.checkpoints.save(context, "failed")
 
     async def _run_with_heartbeat(self, context: RunContext, budget: BudgetManager, operation, *, owner: str | None = None):
         """Run one long stage while persisting usage and enforcing cancel/budget limits."""

@@ -26,6 +26,7 @@ class DriverAdaptersMixin:
             "repair_pending": self._repair_pending,
             "orchestration": self.orchestration,
             "coreact": coreact_snapshot,
+            **({"brief_gate": self.brief_gate} if self.brief_gate is not None else {}),
         }
 
     def execution_records(self) -> list[ExecutionRecord]:

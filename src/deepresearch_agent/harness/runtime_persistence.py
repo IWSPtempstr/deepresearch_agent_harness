@@ -12,6 +12,38 @@ from deepresearch_agent.context.artifact_edit import ArtifactEditContextBuilder
 
 
 class RuntimePersistMixin:
+    async def _commit_clarification_wait(self, context: RunContext, driver: Any, *, owner: str, message: str) -> None:
+        from deepresearch_agent.harness.clarifications import ClarificationRejected, request_from_config
+        from deepresearch_agent.harness.contracts import RunStatus
+
+        request = request_from_config(context.config_snapshot)
+        context.context_snapshot.pop("research_brief", None)
+        if driver is not None and getattr(driver, "requires_brief_gate", False) is True:
+            driver.planner_result = driver.state.plan = driver.brief_gate = None
+            driver.state.context_snapshot.pop("research_brief", None)
+            context.workflow_state = driver.snapshot()
+        else:
+            # ContextBuilder runs before any driver exists. Its rebuild must
+            # not reuse a candidate (or credential) from a previous checkpoint.
+            context.workflow_state = {}
+        if context.status not in {RunStatus.CONTEXT_BUILDING, RunStatus.PLANNING} or request is None:
+            raise ClarificationRejected("当前阶段不能请求澄清或缺少有效问题")
+        self.state_machine.validate(context.status, RunStatus.NEEDS_USER_INPUT)
+        self._attach_prefix_usage(context)
+        version, config = await self.runs.commit_clarification_wait(
+            context.run_id, owner, request, context.model_dump(mode="json"), message=message,
+        )
+        context.checkpoint_version = version
+        context.config_snapshot = config
+        context.status = RunStatus.NEEDS_USER_INPUT
+        await self.events.publish(context.run_id, "run.needs_user_input", stage=context.status.value, payload={
+            "status": context.status.value, "error_code": None,
+        })
+        if request.source == "brief_gate":
+            await self.events.publish(context.run_id, "brief_gate.evaluated", stage=context.status.value, payload={
+                "decision": "ask_user", "plan_generation": context.plan_version,
+            })
+
     async def _persist_plan(self, context: RunContext, driver: Any) -> None:
         if self.trajectory is None:
             return

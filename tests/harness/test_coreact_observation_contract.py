@@ -13,14 +13,13 @@ from deepresearch_agent.harness.action_runner import ActionRunner
 from deepresearch_agent.harness.contracts import SourceMode
 from deepresearch_agent.harness.coreact_support import build_semantic_judge
 from deepresearch_agent.harness.coreact_verifier import CoreActVerifier
-from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDriver
 
-from test_coreact_driver import FakeOrchestrator, ScriptedLLM, action, make_context, ready
+from test_coreact_driver import LoopTestDriver, FakeOrchestrator, ScriptedLLM, action, make_context, ready
 from test_action_runner_isolation import FakeProvider, make_action, make_state
 
 
 def run_driver(orchestrator, llm, **context_overrides):
-    driver = PlanExecuteReportDriver(make_context(**context_overrides), orchestrator)
+    driver = LoopTestDriver(make_context(**context_overrides), orchestrator)
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
     return driver
@@ -70,7 +69,7 @@ def test_observation_filters_non_ledger_evidence_ids():
     """账本外 ID 过滤：外部检索响应不能自行宣称 ledger 成员。"""
     llm = ScriptedLLM([ready()])
     orchestrator = FakeOrchestrator(llm, [])
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     from deepresearch_agent.harness.coreact_state import CoreActLoopState
 
     driver.coreact_loop = CoreActLoopState()
@@ -339,7 +338,7 @@ def test_assessment_dedup_and_conflict_migration():
     """同 claim 的后写评估覆盖先写（updated_step 优先）；supported/unresolved
     状态迁移可审计（携带 check 归因，不暗示事实认证）。"""
     llm = ScriptedLLM([])
-    driver = PlanExecuteReportDriver(make_context(), FakeOrchestrator(llm, []))
+    driver = LoopTestDriver(make_context(), FakeOrchestrator(llm, []))
     from deepresearch_agent.harness.coreact_state import CoreActLoopState
 
     driver.coreact_loop = CoreActLoopState()
@@ -451,7 +450,7 @@ def test_report_degrades_honestly_on_semantic_gaps():
     llm = ScriptedLLM([action("查询一"), ready()])
     orchestrator = E2EFakeOrchestrator(llm)
     orchestrator.execution_outcomes = [(True, "检索增强是一种技术路线；证据内容")]
-    driver = PlanExecuteReportDriver(make_context(), orchestrator)
+    driver = LoopTestDriver(make_context(), orchestrator)
     asyncio.run(driver.plan())
     asyncio.run(driver.execute())
     # 构造一个语义 unknown 的 verdict 元数据（模拟启用语义后的记录）
@@ -476,7 +475,7 @@ def test_report_degrades_honestly_on_semantic_gaps():
 def test_observations_bounded_in_loop_state():
     """观察/评估条数有界：超过上限的旧条目确定性淘汰（防 prompt 膨胀）。"""
     llm = ScriptedLLM([])
-    driver = PlanExecuteReportDriver(make_context(), FakeOrchestrator(llm, []))
+    driver = LoopTestDriver(make_context(), FakeOrchestrator(llm, []))
     from deepresearch_agent.harness.coreact_state import CoreActLoopState
 
     driver.coreact_loop = CoreActLoopState()

@@ -177,6 +177,10 @@ class MessageRepository:
             return rows
 
 
+def _new_run_config(snapshot: dict[str, Any]) -> str:
+    return json_text({**snapshot, "brief_gate_policy_version": 1, "brief_gate_required": True})
+
+
 class RunRepository:
     ACTIVE_STATUSES = ("queued", "context_building", "planning", "executing", "reporting", "verifying", "retrying", "replanning", "pausing", "cancelling")
 
@@ -187,7 +191,7 @@ class RunRepository:
         from backend.app.tenancy import current_tenant_id
 
         now = utc_now_iso()
-        model = RunModel(run_id=new_id("run"), tenant_id=current_tenant_id(), session_id=data.session_id, trigger_message_id=data.trigger_message_id, source_mode=data.source_mode.value, workflow_mode=data.workflow_mode.value, status="queued", config_snapshot_json=json_text(data.config_snapshot), model_snapshot_json="{}", budget_json=json_text(data.budget), usage_json="{}", created_at=now, updated_at=now)
+        model = RunModel(run_id=new_id("run"), tenant_id=current_tenant_id(), session_id=data.session_id, trigger_message_id=data.trigger_message_id, source_mode=data.source_mode.value, workflow_mode=data.workflow_mode.value, status="queued", config_snapshot_json=_new_run_config(data.config_snapshot), model_snapshot_json="{}", budget_json=json_text(data.budget), usage_json="{}", created_at=now, updated_at=now)
         try:
             async with self.database.transaction() as session:
                 session.add(model)
@@ -211,7 +215,7 @@ class RunRepository:
                     return existing_message, existing_run, False
             now = utc_now_iso()
             message_model = MessageModel(message_id=new_id("msg"), tenant_id=current_tenant_id(), session_id=message.session_id, client_message_id=message.client_message_id, role="user", content=message.content, metadata_json=json_text(message.metadata), created_at=now)
-            run_model = RunModel(run_id=new_id("run"), tenant_id=message_model.tenant_id, session_id=run.session_id, trigger_message_id=message_model.message_id, source_mode=run.source_mode.value, workflow_mode=run.workflow_mode.value, status="queued", config_snapshot_json=json_text(run.config_snapshot), model_snapshot_json="{}", budget_json=json_text(run.budget), usage_json="{}", created_at=now, updated_at=now)
+            run_model = RunModel(run_id=new_id("run"), tenant_id=message_model.tenant_id, session_id=run.session_id, trigger_message_id=message_model.message_id, source_mode=run.source_mode.value, workflow_mode=run.workflow_mode.value, status="queued", config_snapshot_json=_new_run_config(run.config_snapshot), model_snapshot_json="{}", budget_json=json_text(run.budget), usage_json="{}", created_at=now, updated_at=now)
             event_model = RunEventModel(run_id=run_model.run_id, event_type="run.queued", stage="queued", payload_json=json_text({"run_id": run_model.run_id, "schema_version": EVENT_SCHEMA_VERSION}), schema_version=EVENT_SCHEMA_VERSION, created_at=now)
             session.add(message_model)
             await session.flush()
@@ -482,7 +486,7 @@ class RunRepository:
             return latest if latest.status in {"paused", "pausing"} or pause_requested else None
 
     async def set_clarification_request(self, run_id: str, request: dict[str, Any]) -> bool:
-        """BC-01：把结构化澄清请求写入 Run 快照（Runtime 在 needs_user_input 前调用）。"""
+        """BC-01：兼容旧调用方；Runtime 使用 commit_clarification_wait。"""
         async with self.database.transaction() as session:
             run = await session.get(RunModel, run_id)
             if run is None:
@@ -495,6 +499,38 @@ class RunRepository:
             run.config_snapshot_json = json_text(snapshot)
             run.updated_at = utc_now_iso()
             return True
+
+    async def commit_clarification_wait(
+        self, run_id: str, owner: str, proposed, state: dict[str, Any], *, message: str,
+    ) -> tuple[int, dict[str, Any]]:
+        """Fence first, then commit the request, waiting status and checkpoint together."""
+        from deepresearch_agent.harness.clarifications import prepare_clarification_request
+        from deepresearch_agent.harness.errors import RunLeaseLost
+        from .trajectory import CheckpointRepository
+
+        async with self.database.transaction() as session:
+            now = utc_now_iso()
+            # This write also locks the row in PostgreSQL and SQLite. A prior
+            # read of lease_owner alone does not fence concurrent takeover.
+            fenced = await session.execute(update(RunModel).where(
+                RunModel.run_id == run_id, RunModel.lease_owner == owner,
+                RunModel.lease_expires_at > now,
+            ).values(updated_at=now))
+            if fenced.rowcount != 1:
+                raise RunLeaseLost("澄清前租约已失效")
+            run = await session.get(RunModel, run_id)
+            snapshot = json.loads(run.config_snapshot_json or "{}")
+            prepare_clarification_request(snapshot, proposed)
+            stage = "needs_user_input"
+            run.config_snapshot_json = json_text(snapshot)
+            run.status = run.current_stage = stage
+            run.error_code = None
+            run.error_message = message
+            run.usage_json = json_text({"limits": state["budget_limits"], "usage": state["budget_usage"]})
+            checkpoint = await CheckpointRepository.save_in_transaction(
+                session, run_id, stage, {**state, "status": stage, "config_snapshot": snapshot},
+            )
+            return checkpoint.version, snapshot
 
     async def record_clarification_answer(
         self, run_id: str, *,
@@ -513,6 +549,8 @@ class RunRepository:
         from deepresearch_agent.harness.clarifications import apply_answer, parse_answers
 
         async with self.database.transaction() as session:
+            # Serialize the idempotency check and answer on both dialects.
+            await session.execute(update(RunModel).where(RunModel.run_id == run_id).values(updated_at=RunModel.updated_at))
             run = await session.get(RunModel, run_id)
             if run is None:
                 return "missing", ""
