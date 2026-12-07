@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from deepresearch_agent.harness.errors import AppError, ErrorCode
-from deepresearch_agent.models.get_models import PrefixAwareChatOpenAI
-from deepresearch_agent.models.prefix_cache import get_current_run
+from deepresearch_agent.harness.errors import AppError, ErrorCode, RunCancelled
+from deepresearch_agent.models.get_models import IncompleteResponseError, OpenAIRefusalError, PrefixAwareChatOpenAI
+from deepresearch_agent.models.prefix_cache import get_current_run, is_current_run_cancelled
 
 
 class ProviderHealth:
@@ -61,6 +62,38 @@ class SlotLimiter:
         self._counts: dict[str, int] = {}
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
+        self._async_waiters: dict[str, set[asyncio.Future]] = {}
+
+    def _rate_limited(self, key: str, started: float) -> LlmRateLimited:
+        try:
+            from deepresearch_agent.observability import LLM_RATE_LIMITED_TOTAL
+
+            LLM_RATE_LIMITED_TOTAL.inc()
+        except Exception:
+            pass
+        return LlmRateLimited(
+            f"LLM 网关排队超时（{key} 并发上限 {self.max_concurrency}）",
+            waited_seconds=time.monotonic() - started,
+        )
+
+    def _release(self, key: str) -> None:
+        with self._condition:
+            remaining = self._counts[key] - 1
+            if remaining == 0:
+                del self._counts[key]
+            else:
+                self._counts[key] = remaining
+            self._condition.notify_all()
+            for waiter in self._async_waiters.get(key, ()):
+                try:
+                    waiter.get_loop().call_soon_threadsafe(self._wake, waiter)
+                except RuntimeError:
+                    continue
+
+    @staticmethod
+    def _wake(waiter: asyncio.Future) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
 
     @contextmanager
     def slot(self, key: str = "default"):
@@ -68,29 +101,43 @@ class SlotLimiter:
         with self._condition:
             while self._counts.get(key, 0) >= self.max_concurrency:
                 remaining = self.queue_timeout_seconds - (time.monotonic() - started)
-                if remaining <= 0 or not self._condition.wait(timeout=max(0.05, remaining)):
-                    if self._counts.get(key, 0) >= self.max_concurrency:
-                        try:
-                            from deepresearch_agent.observability import LLM_RATE_LIMITED_TOTAL
-
-                            LLM_RATE_LIMITED_TOTAL.inc()
-                        except Exception:
-                            pass
-                        raise LlmRateLimited(
-                            f"LLM 网关排队超时（{key} 并发上限 {self.max_concurrency}）",
-                            waited_seconds=time.monotonic() - started,
-                        )
+                if remaining <= 0:
+                    raise self._rate_limited(key, started)
+                self._condition.wait(timeout=remaining)
             self._counts[key] = self._counts.get(key, 0) + 1
         try:
             yield
         finally:
+            self._release(key)
+
+    @asynccontextmanager
+    async def async_slot(self, key: str = "default"):
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        while True:
             with self._condition:
-                remaining = self._counts.get(key, 1) - 1
+                if self._counts.get(key, 0) < self.max_concurrency:
+                    self._counts[key] = self._counts.get(key, 0) + 1
+                    break
+                remaining = self.queue_timeout_seconds - (time.monotonic() - started)
                 if remaining <= 0:
-                    self._counts.pop(key, None)
-                else:
-                    self._counts[key] = remaining
-                self._condition.notify_all()
+                    raise self._rate_limited(key, started)
+                waiter = loop.create_future()
+                self._async_waiters.setdefault(key, set()).add(waiter)
+            try:
+                await asyncio.wait_for(waiter, timeout=remaining)
+            except TimeoutError:
+                raise self._rate_limited(key, started) from None
+            finally:
+                with self._condition:
+                    waiting = self._async_waiters[key]
+                    waiting.discard(waiter)
+                    if not waiting:
+                        del self._async_waiters[key]
+        try:
+            yield
+        finally:
+            self._release(key)
 
 
 _default_limiter: Optional[SlotLimiter] = None
@@ -128,6 +175,8 @@ def _usage_from_result(result: Any) -> dict[str, int]:
     if generations:
         message = getattr(generations[0], "message", None)
         if message is not None:
+            if (unknown := _unknown_usage(message)) is not None:
+                return unknown
             usage_metadata = getattr(message, "usage_metadata", None)
             if isinstance(usage_metadata, dict):
                 candidates.append(usage_metadata)
@@ -149,6 +198,43 @@ def _usage_from_result(result: Any) -> dict[str, int]:
                 values["total_tokens"] = int(values["input_tokens"]) + int(values["output_tokens"])
             return {key: int(value) for key, value in values.items()}
     return usage
+
+
+def _unknown_usage(message: Any) -> dict[str, int] | None:
+    metadata = getattr(message, "response_metadata", None) or {}
+    if metadata.get("usage_unknown") is True:
+        return {**metadata["token_usage"], "usage_unknown": True}
+    return None
+
+
+def _stream_usage(chunk: Any) -> dict[str, int] | None:
+    message = getattr(chunk, "message", chunk)
+    if (unknown := _unknown_usage(message)) is not None:
+        return unknown
+    meta = getattr(message, "usage_metadata", None)
+    if isinstance(meta, dict):
+        input_tokens = int(meta.get("input_tokens") or 0)
+        output_tokens = int(meta.get("output_tokens") or 0)
+        return {
+            "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "total_tokens": int(meta.get("total_tokens", input_tokens + output_tokens)),
+        }
+    return None
+
+
+def _terminal_provider_error(exc: Exception) -> bool:
+    return isinstance(exc, (OpenAIRefusalError, RunCancelled)) or (
+        isinstance(exc, IncompleteResponseError) and not exc.retryable
+    )
+
+
+def _no_failover(exc: Exception) -> bool:
+    return _terminal_provider_error(exc) or bool(getattr(exc, "responses_output_emitted", False))
+
+
+def _check_cancellation() -> None:
+    if is_current_run_cancelled():
+        raise RunCancelled("Run 已请求取消")
 
 
 class FailoverChatOpenAI(PrefixAwareChatOpenAI):
@@ -218,12 +304,17 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
         try:
             result = invoke_primary() if client is self else invoke_client(client)
         except Exception as exc:
-            self.gateway_health.report_failure(label)
-            self._meter(label, None, int((time.monotonic() - started) * 1000), type(exc).__name__)
+            self._meter_failure(label, started, exc)
             return None, exc
         self.gateway_health.report_success(label)
         self._meter(label, result, int((time.monotonic() - started) * 1000), None)
         return result, None
+
+    def _meter_failure(self, label, started, exc, usage=None) -> None:
+        if not _terminal_provider_error(exc):
+            self.gateway_health.report_failure(label)
+        self._meter(label, latency_ms=int((time.monotonic() - started) * 1000), error_code=type(exc).__name__,
+                    usage=getattr(exc, "responses_usage", usage))
 
     def _run_chain(self, invoke_primary, invoke_client):
         """同步调用链：限流排队（按租户键）→ 按健康度逐 provider 尝试。"""
@@ -231,6 +322,7 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
         if limiter is None:
             return self._run_chain_inner(invoke_primary, invoke_client)
         with limiter.slot(self._tenant_key()):
+            _check_cancellation()
             return self._run_chain_inner(invoke_primary, invoke_client)
 
     @staticmethod
@@ -248,6 +340,8 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
             result, error = self._attempt(label, client, invoke_primary, invoke_client)
             if error is None:
                 return result
+            if _no_failover(error):
+                raise error
             last_error = error
         raise AppError(
             ErrorCode.LLM_ALL_PROVIDERS_FAILED,
@@ -257,25 +351,19 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
     # ---- 传输层覆写（所有派生 Runnable 的汇聚点） ------------------
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        primary_generate = super()._generate
         return self._run_chain(
-            lambda: super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs),
+            lambda: primary_generate(messages, stop=stop, run_manager=run_manager, **kwargs),
             lambda client: client._generate(messages, stop=stop, run_manager=run_manager, **kwargs),
         )
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        import asyncio
-
         limiter = self.gateway_limiter
         if limiter is None:
             return await self._agenerate_chain(messages, stop, run_manager, **kwargs)
-        # 同步限流器（threading.Condition）通过 to_thread 复用到异步路径；
-        # 槽位上下文管理器必须先构造再跨线程 enter/exit，保证释放的是同一个槽
-        slot = limiter.slot(self._tenant_key())
-        await asyncio.to_thread(slot.__enter__)
-        try:
+        async with limiter.async_slot(self._tenant_key()):
+            _check_cancellation()
             return await self._agenerate_chain(messages, stop, run_manager, **kwargs)
-        finally:
-            await asyncio.to_thread(slot.__exit__, None, None, None)
 
     async def _agenerate_chain(self, messages, stop, run_manager, **kwargs):
         last_error: Optional[Exception] = None
@@ -287,8 +375,9 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
                 else:
                     result = await client._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
             except Exception as exc:
-                self.gateway_health.report_failure(label)
-                self._meter(label, None, int((time.monotonic() - started) * 1000), type(exc).__name__)
+                self._meter_failure(label, started, exc)
+                if _no_failover(exc):
+                    raise
                 last_error = exc
                 continue
             self.gateway_health.report_success(label)
@@ -299,10 +388,43 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
             f"LLM 网关所有 provider 均不可用（{len(self.gateway_fallbacks) + 1} 个）: {last_error}",
         ) from last_error
 
-    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
-        """评审遗留修复：流式路径与 _agenerate 同权——限流/failover/健康度/计量全覆盖。"""
-        import asyncio
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        primary = super()._stream
+        if not self._use_responses_api({**self._default_params, **kwargs}):
+            yield from primary(messages, stop=stop, run_manager=run_manager, **kwargs)
+            return
+        limiter = self.gateway_limiter
+        if limiter is None:
+            yield from self._stream_chain(primary, messages, stop, run_manager, **kwargs)
+        else:
+            with limiter.slot(self._tenant_key()):
+                _check_cancellation()
+                yield from self._stream_chain(primary, messages, stop, run_manager, **kwargs)
 
+    def _stream_chain(self, primary, messages, stop, run_manager, **kwargs):
+        last_error = None
+        for label, client in self._provider_chain():
+            started = time.monotonic()
+            usage = None
+            emitted = False
+            try:
+                factory = primary if client is self else client._stream
+                for chunk in factory(messages, stop=stop, run_manager=run_manager, **kwargs):
+                    usage = _stream_usage(chunk) or usage
+                    emitted = True
+                    yield chunk
+            except Exception as exc:
+                self._meter_failure(label, started, exc, usage)
+                if emitted or _terminal_provider_error(exc):
+                    raise
+                last_error = exc
+                continue
+            self.gateway_health.report_success(label)
+            self._meter(label, latency_ms=int((time.monotonic() - started) * 1000), usage=usage)
+            return
+        raise AppError(ErrorCode.LLM_ALL_PROVIDERS_FAILED, "All LLM providers failed") from last_error
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
         super_astream = super()._astream
 
         def primary_factory(m, s, rm):
@@ -316,43 +438,29 @@ class FailoverChatOpenAI(PrefixAwareChatOpenAI):
             async for chunk in self._astream_chain(messages, stop, run_manager, primary_factory, client_factory):
                 yield chunk
             return
-        # 与 _agenerate 相同：同步限流器经 to_thread 复用，槽位对象跨 enter/exit 复用
-        slot = limiter.slot(self._tenant_key())
-        await asyncio.to_thread(slot.__enter__)
-        try:
+        async with limiter.async_slot(self._tenant_key()):
+            _check_cancellation()
             async for chunk in self._astream_chain(messages, stop, run_manager, primary_factory, client_factory):
                 yield chunk
-        finally:
-            await asyncio.to_thread(slot.__exit__, None, None, None)
 
     async def _astream_chain(self, messages, stop, run_manager, primary_factory, client_factory):
         last_error: Optional[Exception] = None
         for label, client in self._provider_chain():
             started = time.monotonic()
-            usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            usage = None
             emitted = False
             try:
                 iterator = primary_factory(messages, stop, run_manager) if client is self else client_factory(client, messages, stop, run_manager)
                 async for chunk in iterator:
-                    # token 取最后一个携带 usage_metadata 的 chunk（流式 usage 挂在末尾）
-                    meta = getattr(chunk, "usage_metadata", None)
-                    if isinstance(meta, dict):
-                        input_tokens = int(meta.get("input_tokens") or 0)
-                        output_tokens = int(meta.get("output_tokens") or 0)
-                        usage = {
-                            "input_tokens": input_tokens,
-                            "output_tokens": output_tokens,
-                            "total_tokens": int(meta.get("total_tokens") or (input_tokens + output_tokens)),
-                        }
+                    usage = _stream_usage(chunk) or usage
                     # 评审 F2：产出过 chunk 就不再 failover——备用流从头重放会与
                     # 已发出的前缀重复拼接，此时上抛由调用方按半途失败处理
                     emitted = True
                     yield chunk
             except Exception as exc:
-                self.gateway_health.report_failure(label)
-                self._meter(label, latency_ms=int((time.monotonic() - started) * 1000), error_code=type(exc).__name__, usage=usage)
+                self._meter_failure(label, started, exc, usage)
                 last_error = exc
-                if emitted:
+                if emitted or _terminal_provider_error(exc):
                     raise
                 continue
             self.gateway_health.report_success(label)

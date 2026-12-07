@@ -295,6 +295,7 @@ OPENAI_LLM_CONFIG = {
     "base_url": OPENAI_BASE_URL,
     "timeout": LLM_REQUEST_TIMEOUT_SECONDS,
     "max_retries": LLM_MAX_RETRIES,
+    "use_responses_api": _get_env_bool("OPENAI_USE_RESPONSES_API", False),
 }
 
 # ===== 相似实体检测参数 =====
