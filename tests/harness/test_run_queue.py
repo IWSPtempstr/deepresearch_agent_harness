@@ -299,6 +299,124 @@ async def test_cancel_if_unowned_refuses_while_worker_holds_lease(database, tmp_
     assert persisted.status != "cancelled" and persisted.lease_owner == "live-worker"
 
 
+@pytest.mark.parametrize("status", ["executing", "needs_user_input", "paused", "interrupted"])
+@pytest.mark.parametrize("ttl", [-1, None])
+async def test_rel04_scan_cancels_expired_pending_run_without_requeue(database, tmp_path, status, ttl):
+    from sqlalchemy import update
+    from deepresearch_agent.persistence.models import RunModel
+    from deepresearch_agent.persistence.repositories import CheckpointRepository
+
+    run = await create_queued_run(database)
+    service = _queue_service(database, tmp_path, RecordingQueue())
+    assert await service.runs.acquire_lease(run.run_id, "lost-worker", ttl_seconds=ttl or -1)
+    await service.runs.update_status(run.run_id, status=status, current_stage=status)
+    async with database.transaction() as session:
+        values = {"cancellation_requested": 1}
+        if ttl is None:
+            values["lease_expires_at"] = None
+        await session.execute(update(RunModel).where(RunModel.run_id == run.run_id).values(**values))
+    observed = []
+
+    async def received(event):
+        current = await service.runs.get(run.run_id)
+        assert current.status == "cancelled" and current.lease_owner is None
+        observed.append(event.event_type)
+
+    service.event_bus.subscribe(run.run_id, received)
+    assert await service.recover_expired() == []
+    assert await service.recover_expired() == []
+    assert observed == ["run.cancelled"]
+    assert [event.event_type for event in await service.events.list_after(run.run_id)] == ["run.queued", "run.cancelled"]
+    checkpoint = await CheckpointRepository(database).latest(run.run_id)
+    assert checkpoint.stage == "cancelled"
+    assert json.loads(checkpoint.state_json)["status"] == "cancelled"
+
+
+async def test_rel04_interrupted_live_owner_retains_lease_until_crash(database, tmp_path):
+    from sqlalchemy import update
+    from deepresearch_agent.persistence.models import RunModel
+
+    run = await create_queued_run(database)
+    service = _queue_service(database, tmp_path, RecordingQueue())
+    await service.runs.update_status(run.run_id, status="interrupted", current_stage="interrupted")
+    assert await service.runs.acquire_lease(run.run_id, "live-owner")
+    assert await service.cancel(run.run_id)
+    assert await service.recover_expired() == []
+    current = await service.runs.get(run.run_id)
+    assert current.status == "interrupted" and current.lease_owner == "live-owner" and current.cancellation_requested
+    assert not await service.resume(run.run_id)
+    async with database.transaction() as session:
+        await session.execute(update(RunModel).where(RunModel.run_id == run.run_id).values(lease_expires_at=None))
+    assert await service.recover_expired() == []
+    current = await service.runs.get(run.run_id)
+    assert current.status == "cancelled" and current.lease_owner is None
+    events = await service.events.list_after(run.run_id)
+    assert sum(event.event_type == "run.cancelled" for event in events) == 1
+
+
+async def test_rel04_cancel_checkpoint_failure_rolls_back_without_broadcast(database, tmp_path, monkeypatch):
+    from deepresearch_agent.persistence.repositories import CheckpointRepository
+
+    run = await create_queued_run(database)
+    service = _queue_service(database, tmp_path, RecordingQueue())
+    events = []
+    service.event_bus.subscribe(run.run_id, events.append)
+    save = CheckpointRepository.save_in_transaction
+
+    async def fail_after_checkpoint(*args):
+        await save(*args)
+        raise RuntimeError("crash before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CheckpointRepository, "save_in_transaction", staticmethod(fail_after_checkpoint))
+        with pytest.raises(RuntimeError, match="before commit"):
+            await service.cancel(run.run_id)
+    current = await service.runs.get(run.run_id)
+    assert current.status == "queued" and not current.cancellation_requested
+    assert not events and await CheckpointRepository(database).latest(run.run_id) is None
+    assert await service.cancel(run.run_id)
+    assert [event.event_type for event in events] == ["run.cancelled"]
+    assert sum(row.event_type == "run.cancelled" for row in await service.events.list_after(run.run_id)) == 1
+
+
+@pytest.mark.parametrize("race", ["terminal", "scan", "renew", "takeover_then_expire"])
+async def test_rel04_cas3_loser_reads_current_owner_before_retry(database, tmp_path, monkeypatch, race):
+    run = await create_queued_run(database)
+    service = _queue_service(database, tmp_path, RecordingQueue())
+    runs = service.runs
+    assert await runs.acquire_lease(run.run_id, "first", ttl_seconds=-1)
+    original = runs._cancel_observed
+    owners = []
+
+    async def lose_once(observed, **kwargs):
+        owners.append(observed.lease_owner)
+        if len(owners) == 1:
+            if race == "terminal":
+                await runs.update_status(run.run_id, status="failed")
+            elif race == "scan":
+                assert await runs.mark_expired_leases_interrupted() == [run.run_id]
+            elif race == "renew":
+                assert await runs.acquire_lease(run.run_id, "first")
+            else:
+                assert await runs.acquire_lease(run.run_id, "next", ttl_seconds=-1)
+        return await original(observed, **kwargs)
+
+    monkeypatch.setattr(runs, "_cancel_observed", lose_once)
+    assert (await service.cancel(run.run_id)) == (race != "terminal")
+    current = await runs.get(run.run_id)
+    events = await service.events.list_after(run.run_id)
+    if race in {"terminal", "renew"}:
+        assert owners == ["first"]
+        assert current.lease_owner == "first"
+        assert current.status == ("failed" if race == "terminal" else "queued")
+        assert bool(current.cancellation_requested) == (race == "renew")
+        assert not any(event.event_type == "run.cancelled" for event in events)
+    else:
+        assert owners == ["first", None if race == "scan" else "next"]
+        assert current.status == "cancelled" and current.lease_owner is None
+        assert sum(event.event_type == "run.cancelled" for event in events) == 1
+
+
 async def test_release_does_not_clear_replacement_worker_lease(database, tmp_path):
     """owner fencing：旧 worker 释放时必须带 lease_owner==owner 条件。"""
     run = await create_queued_run(database)

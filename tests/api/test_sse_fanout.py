@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import contextlib
 import json
 import os
 
@@ -93,6 +94,41 @@ async def test_event_bus_publishes_durable_first_then_fanout(database):
     assert fanned["event_id"] == event.event_id
     assert fanned["event_type"] == "run.started"
     assert fanned["payload"]["schema_version"] == persisted[-1].schema_version or isinstance(fanned["payload"].get("schema_version"), int)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_rel04_broadcasts_committed_event_without_a_second_insert(database, rollback):
+    from backend.app.schemas import RunEventCreate
+
+    run = await _create_active_run(database)
+    events = EventRepository(database)
+    fanout = FakeFanout()
+    bus = EventBus(events, fanout=fanout)
+    service = EventStreamService(events, RunRepository(database), bus, heartbeat_seconds=2)
+    async with contextlib.aclosing(service.stream(run.run_id, after_event_id=0)) as stream:
+        assert (await anext(stream))["event"] == "run.queued"
+
+        class Rollback(Exception):
+            pass
+
+        try:
+            async with database.transaction() as session:
+                event = await events.append_in_transaction(session, RunEventCreate(
+                    run_id=run.run_id, event_type="run.interrupted", stage="interrupted", payload={},
+                ))
+                assert all(row.event_id != event.event_id for row in await events.list_after(run.run_id))
+                assert not fanout.published
+                if rollback:
+                    raise Rollback
+        except Rollback:
+            assert [row.event_type for row in await events.list_after(run.run_id)] == ["run.queued"]
+            assert not fanout.published
+        else:
+            await bus.broadcast_committed(event)
+            assert [row.event_type for row in await events.list_after(run.run_id)] == ["run.queued", "run.interrupted"]
+            assert [item["event_id"] for item in fanout.published] == [event.event_id]
+            received = await asyncio.wait_for(anext(stream), timeout=0.5)
+            assert received["event"] == "run.interrupted" and int(received["id"]) == event.event_id
 
 
 class ExplodingFanout(FakeFanout):

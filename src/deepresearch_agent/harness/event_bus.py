@@ -27,6 +27,11 @@ class EventBus:
 
     async def publish(self, run_id: str, event_type: str, *, stage: str | None = None, payload: dict[str, Any] | None = None):
         event = await self.repository.append(RunEventCreate(run_id=run_id, event_type=event_type, stage=stage, payload=payload or {}))
+        await self.broadcast_committed(event)
+        return event
+
+    async def broadcast_committed(self, event) -> None:
+        run_id = event.run_id
         if self.fanout is not None:
             # 评审 H2：扇出是 best-effort——durable 落库已完成，Redis 故障绝不能
             # 传播进状态机（否则 Run 被误标 FAILED）。SSE 消费方有 DB 重放兜底。
@@ -50,5 +55,4 @@ class EventBus:
             outcome = callback(event)
             if inspect.isawaitable(outcome):
                 await outcome
-        return event
 

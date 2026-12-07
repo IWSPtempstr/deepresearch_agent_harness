@@ -1,14 +1,22 @@
-# 由 harness/runtime.py 拆分（T-014），方法体与原位置逐行一致。
-"""阶段持久化与工件保存（原 _persist_plan 等 5 个方法）。"""
+"""Runtime persistence for stage boundaries, action settlement, and artifacts."""
 from __future__ import annotations
 
 
 import json
 import hashlib
+from contextvars import ContextVar
 from typing import Any
+from backend.app.schemas import RunEventCreate
+from sqlalchemy import select
 from deepresearch_agent.harness.budgets import BudgetManager
 from deepresearch_agent.harness.run_context import RunContext
 from deepresearch_agent.context.artifact_edit import ArtifactEditContextBuilder
+from deepresearch_agent.persistence.models import EvidenceModel, RunEventModel, ToolCallModel
+from deepresearch_agent.persistence.repositories import CheckpointRepository, EventRepository, EvidenceRepository
+from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
+
+
+execution_owner = ContextVar("runtime_execution_owner", default=None)
 
 
 class RuntimePersistMixin:
@@ -32,19 +40,13 @@ class RuntimePersistMixin:
         self._attach_prefix_usage(context)
         version, config = await self.runs.commit_clarification_wait(
             context.run_id, owner, request, context.model_dump(mode="json"), message=message,
+            broadcast=self.events.broadcast_committed,
         )
         context.checkpoint_version = version
         context.config_snapshot = config
         context.status = RunStatus.NEEDS_USER_INPUT
-        await self.events.publish(context.run_id, "run.needs_user_input", stage=context.status.value, payload={
-            "status": context.status.value, "error_code": None,
-        })
-        if request.source == "brief_gate":
-            await self.events.publish(context.run_id, "brief_gate.evaluated", stage=context.status.value, payload={
-                "decision": "ask_user", "plan_generation": context.plan_version,
-            })
 
-    async def _persist_plan(self, context: RunContext, driver: Any) -> None:
+    async def _persist_plan(self, context: RunContext, driver: Any, *, session=None) -> None:
         if self.trajectory is None:
             return
         record = driver.plan_record()
@@ -52,9 +54,63 @@ class RuntimePersistMixin:
             return
         plan, tasks = record
         plan_id = str(plan.get("plan_id") or f"plan_{context.run_id}_{context.plan_version}")
-        await self.trajectory.save_plan(run_id=context.run_id, plan_id=plan_id, version=context.plan_version, status=str(plan.get("status", "executing")), plan=plan, tasks=tasks, source_mode=context.source_mode.value)
+        kwargs = dict(run_id=context.run_id, plan_id=plan_id, version=context.plan_version,
+                      status=str(plan.get("status", "executing")), plan=plan, tasks=tasks, source_mode=context.source_mode.value)
+        if session is not None:
+            await self.trajectory.save_plan_in_transaction(session, **kwargs)
+        elif (owner := execution_owner.get()) is not None:
+            async with self.runs.database.transaction() as transaction:
+                await self.runs.fence(transaction, context.run_id, owner, context.status.value)
+                await self.trajectory.save_plan_in_transaction(transaction, **kwargs)
+        else:
+            await self.trajectory.save_plan(**kwargs)
 
-    async def _commit_coreact_step(self, context: RunContext, driver: Any, budget: BudgetManager, *, owner: str = "") -> None:
+    async def _save_checkpoint(self, context, stage, *, contract_checks=()):
+        owner = execution_owner.get()
+        if owner is None:
+            return await self.checkpoints.save(context, stage)
+        async with self.runs.database.transaction() as session:
+            await self.runs.fence(session, context.run_id, owner, context.status.value)
+            for check in contract_checks:
+                await self.contract_repository.upsert_in_transaction(session, check)
+            checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, stage, context.model_dump(mode="json"))
+        context.checkpoint_version = checkpoint.version
+        return checkpoint
+
+    async def _commit_plan_boundary(self, context, target, *, event_type, payload, driver=None):
+        source = context.status
+        if source is not target:
+            self.state_machine.validate(source, target)
+        owner = execution_owner.get()
+        self._attach_prefix_usage(context)
+        stage = target.value
+        state = {**context.model_dump(mode="json"), "status": stage}
+        async with self.runs.database.transaction() as session:
+            run = await self.runs.fence(session, context.run_id, owner, source.value)
+            if driver is not None:
+                await self._persist_plan(context, driver, session=session)
+            run.current_stage = stage
+            if run.status != "pausing":
+                run.status = stage
+            run.usage_json = json_text({"limits": context.budget_limits.model_dump(), "usage": context.budget_usage.model_dump()})
+            run.error_code = run.error_message = None
+            run.updated_at = utc_now_iso()
+            checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, stage, state)
+            events = []
+            if driver is not None and getattr(driver, "brief_gate", None):
+                events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                    run_id=context.run_id, event_type="brief_gate.evaluated", stage=stage,
+                    payload={"decision": "pass", "plan_generation": context.plan_version, "gate_version": driver.brief_gate["gate_version"]},
+                )))
+            events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                run_id=context.run_id, event_type=event_type, stage=stage, payload=payload,
+            )))
+        context.status = target
+        context.checkpoint_version = checkpoint.version
+        for event in events:
+            await self.events.broadcast_committed(event)
+
+    async def _commit_coreact_step(self, context: RunContext, driver: Any, budget: BudgetManager, *, owner: str = "", step_event=None) -> None:
         """Persist one controller action durably, then snapshot the loop state.
 
         Idempotency: plan/task rows use stable IDs and tool calls/evidence use
@@ -62,97 +118,166 @@ class RuntimePersistMixin:
         instead of duplicating them. The checkpoint keeps the loop cursor so a
         takeover resumes at the next action instead of replaying the batch.
         """
-        if self.trajectory is None:
-            return
-        # T-016 fencing（check-then-write）：租约已易主时本实例绝不能再写。
-        # TOCTOU 窗口仍在（校验与写入非原子），全量条件 UPDATE 留后续硬化。
-        if owner:
-            run = await self.runs.get(context.run_id)
-            if run is None or run.lease_owner != owner:
-                from deepresearch_agent.harness.errors import RunLeaseLost
+        events = []
+        async with self.runs.database.transaction() as session:
+            run = (await self.runs.fence(session, context.run_id, owner, context.status.value)
+                   if owner else None)
+            await self._persist_plan(context, driver, session=session)
+            await session.flush()
+            await self._persist_execution_in_transaction(session, context, driver, budget, events)
+            context.budget_usage = budget.usage
+            context.workflow_state = driver.snapshot()
+            if run is not None:
+                run.usage_json = json_text(budget.snapshot())
+            checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, "executing", context.model_dump(mode="json"))
+            if step_event is not None:
+                events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                    run_id=context.run_id, event_type="coreact.step_committed", stage="executing", payload=step_event,
+                )))
+        context.checkpoint_version = checkpoint.version
+        for event in events:
+            await self.events.broadcast_committed(event)
 
-                raise RunLeaseLost("租约已易主，放弃步级提交")
-        await self._persist_plan(context, driver)
-        await self._persist_execution(context, driver, budget)
-        context.budget_usage = budget.usage
-        context.workflow_state = driver.snapshot()
-        await self.checkpoints.save(context, "executing")
+    async def _persist_execution_in_transaction(self, session, context, driver, budget, events):
+        from deepresearch_agent.harness.errors import AppError, ErrorCode
+        from deepresearch_agent.harness.policies import SourcePolicy
 
-    async def _published_event_keys(self, run_id: str) -> tuple[set[str], set[str]]:
-        """Collect task/tool keys of already-published events, paging past the
-        500-row default window so late-run dedup still sees early events."""
-        live_task_ids: set[str] = set()
-        live_tool_ids: set[str] = set()
-        after_event_id = 0
-        while True:
-            batch = await self.events.repository.list_after(run_id, after_event_id=after_event_id, limit=1000)
-            if not batch:
-                break
-            for item in batch:
-                payload = json.loads(item.payload_json or "{}")
-                if item.event_type in {"task.completed", "task.failed"}:
-                    live_task_ids.add(str(payload.get("task_id", "")))
-                elif item.event_type in {"tool.completed", "tool.failed"}:
-                    live_tool_ids.add(str(payload.get("tool_call_id", "")))
-            after_event_id = batch[-1].event_id
-            if len(batch) < 1000:
-                break
-        return live_task_ids, live_tool_ids
+        run_id = context.run_id
+        rows = await session.scalars(select(RunEventModel).where(
+            RunEventModel.run_id == run_id, RunEventModel.event_type.in_(("task.completed", "task.failed", "tool.completed", "tool.failed")),
+        ))
+        published_tasks = set()
+        published_calls = set()
+        for row in rows:
+            if row.event_type in {"task.completed", "task.failed"}:
+                published_tasks.add(json.loads(row.payload_json or "{}").get("task_id"))
+            elif row.event_type in {"tool.completed", "tool.failed"}:
+                published_calls.add(json.loads(row.payload_json or "{}").get("tool_call_id"))
 
-    async def _persist_execution(self, context: RunContext, driver: Any, budget: BudgetManager) -> None:
-        seen_calls: set[str] = set()
-        live_task_ids, live_tool_ids = await self._published_event_keys(context.run_id)
-        published_evidence_ids = {item.evidence_id for item in await self.evidence_repository.list_for_run(context.run_id)}
+        async def append(event_type, payload):
+            events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                run_id=run_id, event_type=event_type, stage="executing", payload=payload,
+            )))
+
         records = driver.execution_records()
-        reported_tokens = sum(
-            self._token_usage_total(record.metadata.token_usage)
-            for record in records
-        )
+        durable = list(await session.scalars(select(ToolCallModel).where(ToolCallModel.run_id == run_id)))
+        # An old process could commit a ToolCall before persisting its usage or cursor.
+        budget.usage.tool_calls = max(budget.usage.tool_calls, len(durable))
+        budget.usage.tavily_calls = max(budget.usage.tavily_calls, sum(
+            SourcePolicy.TOOL_API.get(row.tool_name) == "tavily"
+            or (row.tool_name not in SourcePolicy.TOOL_API and row.source_mode == "web") for row in durable
+        ))
+        budget.usage.scholar_api_calls = max(budget.usage.scholar_api_calls, sum(
+            SourcePolicy.TOOL_API.get(row.tool_name) == "scholar" for row in durable
+        ))
+        budget.assert_available()
+        reported_tokens = sum(self._token_usage_total(record.metadata.token_usage) for record in records)
         if reported_tokens:
             budget.observe_tokens(reported_tokens)
         for record in records:
-            if record.task_id not in live_task_ids:
-                await self.events.publish(context.run_id, "task.completed", stage="executing", payload={"task_id": record.task_id, "evidence_count": len(record.evidence)})
+            if record.task_id not in published_tasks:
+                review = record.metadata.environment.get("coreact", {}).get("verdict", {})
+                failed = review.get("passed") is False or any(call.status == "failed" for call in record.tool_calls)
+                status = "failed" if failed else "completed"
+                await append(f"task.{status}", {"task_id": record.task_id, "record_id": record.record_id,
+                                                "status": status, "evidence_count": len(record.evidence)})
+                published_tasks.add(record.task_id)
             for call in record.tool_calls:
-                if call.tool_call_id in seen_calls:
-                    continue
-                seen_calls.add(call.tool_call_id)
-                existing = await self.trajectory.get_tool_call(call.tool_call_id) if self.trajectory else None
-                if existing is not None and existing.status == "completed":
-                    continue
+                existing = await session.get(ToolCallModel, call.tool_call_id)
+                if existing and (existing.run_id != run_id or existing.task_id != record.task_id):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "工具调用归属不明确")
                 if existing is None:
-                    # 计费跟随首次写入：行已存在（含 failed）说明首次提交已计费，
-                    # 崩溃重放/步级重复提交不得重复 consume_tool。
-                    # S1：web 聚合通道内按工具名区分 Tavily / 学术 API；未知的
-                    # 旧 web 工具名保持原口径（计入 tavily）。
-                    from deepresearch_agent.harness.policies import SourcePolicy
-
-                    api = SourcePolicy.TOOL_API.get(str(call.tool_name))
-                    budget.consume_tool(
-                        tavily=api == "tavily" or (api is None and call.source_mode == "web"),
-                        scholar=api == "scholar",
-                    )
-                if self.trajectory:
-                    # S3：多来源 Run 的 tool_calls 行按任务通道记录。
-                    await self.trajectory.prepare_tool_call(tool_call_id=call.tool_call_id, run_id=context.run_id, task_id=record.task_id, tool_name=call.tool_name, source_mode=call.source_mode, args=call.args)
-                    await self.trajectory.complete_tool_call(call.tool_call_id, result=call.result, error_code="TOOL_FAILED" if call.status == "failed" else None)
-                tool_payload: dict[str, Any] = {"task_id": record.task_id, "tool_call_id": call.tool_call_id, "tool_name": call.tool_name}
-                if isinstance(call.args, dict) and call.args.get("query"):
-                    tool_payload["query"] = str(call.args["query"])[:300]
-                if isinstance(call.result, dict):
-                    tool_payload["result_count"] = len(call.result.get("result_ids", []) or [])
-                if not tool_payload.get("result_count") and record.evidence:
-                    tool_payload["result_count"] = len(record.evidence)
-                if call.tool_call_id not in live_tool_ids:
-                    await self.events.publish(context.run_id, "tool.completed" if call.status != "failed" else "tool.failed", stage="executing", payload=tool_payload)
-
+                    api = SourcePolicy.TOOL_API.get(call.tool_name)
+                    budget.consume_tool(tavily=api == "tavily" or (api is None and call.source_mode == "web"), scholar=api == "scholar")
+                    existing = ToolCallModel(tool_call_id=call.tool_call_id, run_id=run_id, task_id=record.task_id,
+                                             tool_name=call.tool_name, source_mode=call.source_mode,
+                                             args_json=json_text(call.args), status="prepared", created_at=utc_now_iso())
+                    session.add(existing)
+                if existing.status == "prepared":
+                    existing.status = "failed" if call.status == "failed" else "completed"
+                    existing.result_json = json_text(call.result) if call.result is not None else None
+                    existing.error_code = "TOOL_FAILED" if call.status == "failed" else None
+                    existing.completed_at = utc_now_iso()
+                if call.tool_call_id not in published_calls:
+                    payload = {
+                        "task_id": record.task_id, "tool_call_id": call.tool_call_id, "tool_name": call.tool_name,
+                        "status": call.status, "result_count": len(record.evidence),
+                    }
+                    if isinstance(call.args, dict) and call.args.get("query"):
+                        payload["query"] = str(call.args["query"])[:300]
+                    if isinstance(call.result, dict):
+                        rendered = json.dumps(call.result, ensure_ascii=False, default=str)
+                        payload.update(result_count=len(call.result.get("result_ids", []) or []) or len(record.evidence),
+                                       output_preview=rendered[:4000], output_truncated=len(rendered) > 4000)
+                    await append("tool.failed" if call.status == "failed" else "tool.completed", payload)
+                    published_calls.add(call.tool_call_id)
         for task_id, tool_call_id, provider, result in driver.evidence_results():
-            saved = await self.evidence_ledger.record_results(run_id=context.run_id, task_id=task_id, tool_call_id=tool_call_id, provider=str(provider), results=[result])
-            for item in saved:
-                if item.evidence_id in published_evidence_ids:
+            for assigned, data in self.evidence_ledger.assign(run_id=run_id, task_id=task_id, tool_call_id=tool_call_id,
+                                                               provider=str(provider), results=[result]):
+                if await session.get(EvidenceModel, data.evidence_id) is None:
+                    await EvidenceRepository.upsert_in_transaction(session, data, metadata=assigned.metadata.model_dump(mode="json"))
+                    await append("evidence.added", {"task_id": task_id, "evidence_id": data.evidence_id, "source_mode": data.source_mode.value})
+
+    async def _recover_partial_attempts(self, context, driver):
+        from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionRecord, ToolCall
+        from deepresearch_agent.agents.multi_agent.core.retrieval_result import RetrievalResult
+        from deepresearch_agent.harness.brief_gate import validate_action_admission
+        from deepresearch_agent.harness.errors import AppError, ErrorCode
+        from deepresearch_agent.agents.multi_agent.core.plan_spec import TaskNode
+
+        loop = getattr(driver, "coreact_loop", None)
+        if loop is None or self.trajectory is None:
+            return
+        recovered = {}
+        async with self.runs.database.sessions() as session:
+            rows = {row.tool_call_id: row for row in await session.scalars(
+                select(ToolCallModel).where(ToolCallModel.run_id == context.run_id),
+            )}
+            for item in loop.inflight_items():
+                if item.attempt_key in loop.committed_action_attempts:
                     continue
-                published_evidence_ids.add(item.evidence_id)
-                await self.events.publish(context.run_id, "evidence.added", stage="executing", payload={"task_id": task_id, "evidence_id": item.evidence_id, "source_mode": item.source_mode.value})
+                task = TaskNode.model_validate(item.task)
+                validate_action_admission(context, task)
+                call_id = f"call-{context.run_id}-{task.task_id}-a{item.attempt}"
+                row = rows.get(call_id)
+                if row is None:
+                    continue
+                if row.task_id != task.task_id or row.tool_name != task.task_type or row.source_mode != task.source_mode:
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用与在途动作不匹配")
+                if row.status == "prepared":
+                    continue
+                if row.status not in {"completed", "failed"}:
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用状态无效")
+                result = json.loads(row.result_json) if row.result_json else None
+                saved = list(await session.scalars(select(EvidenceModel).where(
+                    EvidenceModel.run_id == context.run_id, EvidenceModel.tool_call_id == call_id,
+                )))
+                entries = result.get("retrieval_results") if isinstance(result, dict) else None
+                if row.status == "completed" and not isinstance(entries, list):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "旧工具结果缺少可归属的检索记录")
+                evidence = [RetrievalResult.from_dict(entry) for entry in entries or []]
+                assigned = self.evidence_ledger.assign(run_id=context.run_id, task_id=task.task_id, tool_call_id=call_id,
+                                                       provider=str((result or {}).get("provider") or task.task_type), results=evidence)
+                if any(entry.evidence_id not in {data.evidence_id for _, data in assigned} for entry in saved):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "旧持久证据无法与工具结果对应")
+                recovered[item.attempt_key] = ExecutionRecord(
+                    task_id=task.task_id, session_id=context.session_id, worker_type="retrieval_executor",
+                    inputs={"payload": json.loads(row.args_json), "task": item.task}, evidence=evidence,
+                    tool_calls=[ToolCall(tool_call_id=call_id, tool_name=row.tool_name, source_mode=row.source_mode,
+                                         args=json.loads(row.args_json), result=result,
+                                         status="failed" if row.status == "failed" else "success")],
+                )
+        driver._recovered_attempts = recovered
+
+    async def _persist_execution(self, context: RunContext, driver: Any, budget: BudgetManager) -> None:
+        owner = execution_owner.get()
+        events = []
+        async with self.runs.database.transaction() as session:
+            run = await self.runs.fence(session, context.run_id, owner, context.status.value)
+            await self._persist_execution_in_transaction(session, context, driver, budget, events)
+            run.usage_json = json_text(budget.snapshot())
+        for event in events:
+            await self.events.broadcast_committed(event)
 
     @staticmethod
     def _token_usage_total(usage: dict[str, Any] | None) -> int:

@@ -1,7 +1,12 @@
 """Frozen Brief Gate v1 acceptance tests against real Runtime/SQLite, offline tools."""
 
 import json
+import os
+import subprocess
+import sys
+import tarfile
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -170,6 +175,7 @@ async def test_bg02_bg07_invalid_plan_fails_before_persistence_or_execution(rig,
             rig.last.driver.context.budget_limits.max_tool_calls = 0
         else:
             node.parameters["read_only"] = False
+            node.parameters["provider_idempotency_key"] = f"call-{state.run_id}-{node.task_id}-a{node.attempt}"
 
     rig.orchestrator.mutate = mutate
     context = await rig.runtime().execute_run(rig.id)
@@ -177,6 +183,73 @@ async def test_bg02_bg07_invalid_plan_fails_before_persistence_or_execution(rig,
     assert context.plan_version == rig.counts["plan"] == 1
     assert dispatch_counts(rig) == (0, 0, 0)
     await assert_no_plan_or_report(rig)
+
+
+async def test_rel03_partial_web_configuration_allows_missing_key(rig):
+    def mutate(state, result):
+        rig.last.driver.context.config_snapshot["web_apis"] = {"scholar": False}
+
+    rig.orchestrator.mutate = mutate
+    context = await rig.runtime().execute_run(rig.id)
+    assert context.status is RunStatus.COMPLETED
+    assert rig.counts["tool"] == 1
+
+
+@pytest.mark.parametrize("entry", ["controller", "parallel", "advisor", "correction", "replay"])
+async def test_rel03_rejects_effectful_actions_at_each_dispatch_entry(rig, entry, monkeypatch):
+    from deepresearch_agent.harness.action_models import PreActionVerification
+    from deepresearch_agent.harness.coreact_controller import ControllerDecision
+    from deepresearch_agent.harness.pre_action_advisor import PreActionAdvisor
+
+    monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_MAX_PARALLEL", 2 if entry == "parallel" else 1)
+    original = rig.orchestrator.execute_action
+
+    def execute(state, task):
+        successful, error, record = original(state, task)
+        if entry == "correction":
+            record.evidence = []
+        return successful, error, record
+
+    rig.orchestrator.execute_action = execute
+
+    def effectful(task):
+        task.parameters.update(read_only=False, provider_idempotency_key=f"call-{rig.id}-{task.task_id}-a1")
+        return task
+
+    if entry == "replay":
+        class Crash(rig.Driver):
+            async def _coreact_persist_intent(self, plan):
+                await super()._coreact_persist_intent(plan)
+                raise RunLeaseLost("stop after intent")
+
+        runtime = rig.runtime(Crash)
+        await runtime.execute_run(rig.id)
+        checkpoint = await runtime.checkpoints.restore(rig.id)
+        loop = checkpoint.workflow_state["coreact"]
+        for item in [*loop["pending_batch"], loop["pending_action"]]:
+            item["task"] = effectful(TaskNode.model_validate(item["task"])).model_dump(mode="json")
+        await runtime.checkpoints.save(checkpoint, "executing")
+        await update_run(rig, status="interrupted", current_stage="interrupted")
+    else:
+        if entry == "advisor":
+            monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_PRE_ACTION_MODE", "advisory")
+            monkeypatch.setattr(PreActionAdvisor, "advise", lambda *a, **k: PreActionVerification(status="fail"))
+
+        def decide(self, context):
+            if not context.eligible_tasks or context.decisions_used > 1:
+                return ControllerDecision(ready_to_report=True)
+            task = TaskNode.model_validate(context.eligible_tasks[0])
+            if entry == "parallel" and context.decisions_used == 0:
+                effectful(rig.last.driver.state.plan.task_graph.nodes[1])
+            if entry == "controller" or (entry in {"advisor", "correction"} and context.decisions_used == 1):
+                task.parameters["query"] = "侧写副作用测试"
+                effectful(task)
+            return ControllerDecision(action=task)
+
+        monkeypatch.setattr(CoreActController, "decide", decide)
+    await rig.runtime().execute_run(rig.id)
+    assert all(task.parameters.get("read_only") is not False for task in rig.orchestrator.executed)
+    assert rig.counts["tool"] == int(entry in {"parallel", "correction"})
 
 
 @pytest.mark.parametrize("case,code", [
@@ -525,21 +598,212 @@ async def test_bg06a_legacy_only_midflight_and_test_driver_opt_out(rig, scenario
 
     status = "replanning" if scenario == "old_replan" else "executing"
     await stage_checkpoint(rig, current_status=status, legacy=True, cp_mutation=configure)
-    if scenario in {"staged", "old_fresh"}:
+    if scenario in {"staged", "old_fresh", "old_midflight", "old_replan"}:
         context = await rig.runtime().execute_run(rig.id)
         await assert_failed(rig, context, ErrorCode.LEGACY_WORKFLOW_UNSUPPORTED if scenario == "staged" else ErrorCode.CONFIGURATION_INVALID)
         assert dispatch_counts(rig) == (0, 0, 0)
         return
-    before = rig.counts["plan"]
+
+
+@pytest.mark.parametrize("marker", ["requested", "admitted", "old_pending", "old_admitted", "dual", "wrong_generation"])
+async def test_rel01_interrupted_replan_uses_only_attributed_generation(rig, marker):
+    def mutate(context):
+        context.budget_usage.replans = 1
+        if marker in {"requested", "old_pending", "dual"}:
+            context.workflow_state["verification_failures"] = ["min_evidence"]
+        if marker == "requested":
+            context.workflow_state["replan_state"] = {"state": "requested", "trigger_plan_version": context.plan_version, "failures": ["min_evidence"]}
+        if marker in {"admitted", "wrong_generation"}:
+            context.workflow_state["replan_state"] = {"state": "admitted", "plan_generation": context.plan_version + (marker == "wrong_generation")}
+        if marker in {"old_pending", "dual"}:
+            context.workflow_state["replan_pending"] = True
+        if marker in {"old_admitted", "dual"}:
+            context.workflow_state["replan_admitted"] = True
+
+    await stage_checkpoint(rig, current_status="replanning", cp_mutation=mutate)
+    await update_run(rig, status="interrupted", current_stage="interrupted")
     final = await rig.runtime().execute_run(rig.id)
-    assert final.status is RunStatus.COMPLETED
-    assert rig.counts["plan"] - before == (1 if scenario == "old_replan" else 0)
-    assert bool(final.workflow_state.get("brief_gate")) == (scenario == "old_replan")
+    if marker in {"dual", "wrong_generation"}:
+        assert final.status is RunStatus.FAILED and dispatch_counts(rig) == (0, 0, 0)
+        assert rig.counts["plan"] == 1
+    else:
+        assert final.status is RunStatus.COMPLETED
+        assert final.budget_usage.replans == 1
+        assert rig.counts["plan"] == 1 + (marker in {"requested", "old_pending"})
+        assert final.workflow_state.get("replan_state") is None
+
+
+@pytest.mark.parametrize("window", ["before_request", "after_request", "after_admission"])
+async def test_rel01_replan_commit_windows_keep_debit_and_skip_obsolete_plan(rig, window, monkeypatch):
+    monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_MAX_PARALLEL", 1)
+    original = rig.orchestrator.execute_action
+
+    def execute(state, task):
+        succeeded, error, record = original(state, task)
+        if rig.counts["plan"] == 1:
+            record.evidence = []
+        return succeeded, error, record
+
+    rig.orchestrator.execute_action = execute
+
+    def new_plan_ids(state, result):
+        if rig.counts["plan"] >= 2:
+            for node in result.plan_spec.task_graph.nodes:
+                node.task_id = f"new_{node.task_id}"
+                node.parameters["query"] += " 补充资料"
+
+    rig.orchestrator.mutate = new_plan_ids
+    runtime = rig.runtime()
+    commit = runtime._commit_plan_boundary
+
+    async def crash(context, target, **kwargs):
+        event = kwargs["event_type"]
+        if window == "before_request" and event == "plan.replanning":
+            raise RunLeaseLost("before requested transaction")
+        await commit(context, target, **kwargs)
+        if (window, event) in {("after_request", "plan.replanning"), ("after_admission", "plan.revised")}:
+            raise RunLeaseLost("after transaction commit")
+
+    runtime._commit_plan_boundary = crash
+    await runtime.execute_run(rig.id)
+    row = await rig.runs.get(rig.id)
+    assert json.loads(row.usage_json)["usage"]["replans"] == int(window != "before_request")
+    plans_before = rig.counts["plan"]
+    tool_calls_before = len(rig.orchestrator.executed)
+    await update_run(rig, status="interrupted", current_stage="interrupted")
+    resumed = rig.runtime()
+    persist_intent = resumed._make_intent_persist
+
+    def inspect_intent(*args, **kwargs):
+        persist = persist_intent(*args, **kwargs)
+
+        async def inspect(driver):
+            await persist(driver)
+            checkpoint = await resumed.checkpoints.restore(rig.id)
+            assert checkpoint.plan_version == 2
+            assert not checkpoint.workflow_state.get("replan_state")
+            assert checkpoint.workflow_state["coreact"]["pending_action"]["plan_generation"] == 2
+
+        return inspect
+
+    resumed._make_intent_persist = inspect_intent
+    final = await resumed.execute_run(rig.id)
+    assert final.status is RunStatus.COMPLETED, (await rig.runs.get(rig.id)).error_message
+    assert final.budget_usage.replans == 1
+    assert rig.counts["plan"] - plans_before == int(window != "after_admission")
+    resumed_actions = rig.orchestrator.executed[tool_calls_before:]
+    assert resumed_actions and all(task.task_id.startswith("new_") for task in resumed_actions)
+    events = await EventRepository(rig.db).list_after(rig.id)
+    assert sum(event.event_type == "plan.replanning" for event in events) == 1
+    assert sum(event.event_type == "plan.revised" for event in events) == 1
+    assert not final.workflow_state.get("replan_state")
+
+
+async def test_rel01_rollback_reader_isolated_from_incompatible_nonterminal_runs(rig, tmp_path):
+    import io
+
+    base = await rig.runs.get(rig.id)
+    cases = {
+        "requested": ("replanning", {"replan_state": {"state": "requested", "trigger_plan_version": 1, "failures": ["min_evidence"]}}),
+        "admitted": ("interrupted", {"replan_state": {"state": "admitted", "plan_generation": 2}}),
+        "multi_attempt": ("executing", {"coreact": {"committed_action_attempts": ["action_task#a1", "action_task#a2"]}}),
+        "paused": ("paused", {}),
+        "waiting": ("needs_user_input", {}),
+    }
+    checkpoint = CheckpointRepository(rig.db)
+    ids = {}
+    for label, (status, workflow) in cases.items():
+        _, row, _ = await rig.runs.create_for_user_message(
+            MessageCreate(session_id=base.session_id, role="user", content=label),
+            RunCreate(session_id=base.session_id, trigger_message_id="atomic",
+                      source_mode=SourceMode.WEB, workflow_mode=WorkflowMode.PLAN_EXECUTE_REPORT),
+        )
+        ids[label] = row.run_id
+        await rig.runs.update_status(row.run_id, status=status, current_stage=status)
+        await checkpoint.save(row.run_id, status, {"status": status, "workflow_state": workflow})
+
+    # Intake and workers are absent in the fixture. The old reader gets an empty,
+    # separately provisioned database while every incompatible run stays isolated.
+    async with rig.db.sessions() as session:
+        inventory = {row.run_id: row.status for row in await session.scalars(select(RunModel).where(
+            RunModel.status.in_(RunRepository.NONTERMINAL_STATUSES),
+        ))}
+    assert {label: inventory[run_id] for label, run_id in ids.items()} == {label: status for label, (status, _) in cases.items()}
+    for run_id in ids.values():
+        assert CheckpointRepository.verify(await checkpoint.latest(run_id))
+
+    old_root = tmp_path / "rollback-reader"
+    old_root.mkdir()
+    root = Path(__file__).resolve().parents[2]
+    archive = subprocess.check_output(["git", "archive", "5a6878b", "src", "backend"], cwd=root)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+        files.extractall(old_root, filter="data")
+    script = """
+import asyncio
+import sys
+from deepresearch_agent.harness.recovery import RecoveryManager
+from deepresearch_agent.persistence import Database
+from deepresearch_agent.persistence.repositories import RunRepository
+
+async def check():
+    db = Database('sqlite+aiosqlite:///:memory:')
+    try:
+        await db.create_schema()
+        runs = RunRepository(db)
+        assert await RecoveryManager(runs).scan() == []
+        for run_id in sys.argv[1:]:
+            assert await runs.get(run_id) is None
+            assert not await runs.resume(run_id)
+            assert not await runs.acquire_lease(run_id, 'rollback-worker')
+    finally:
+        await db.close()
+
+asyncio.run(check())
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script, *ids.values()], cwd=old_root,
+                            env={**os.environ, "PYTHONPATH": str(old_root / "src")}, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("damage", [None, "generation", "null_gate"])
+async def test_rel06_legacy_requires_attributable_durable_record(rig, damage, monkeypatch):
+    monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_MAX_PARALLEL", 1)
+    runtime = rig.runtime()
+    commit = runtime._commit_coreact_step
+
+    async def crash(*args, **kwargs):
+        await commit(*args, **kwargs)
+        raise RunLeaseLost("after a real settlement")
+
+    runtime._commit_coreact_step = crash
+    await runtime.execute_run(rig.id)
+    context = await runtime.checkpoints.restore(rig.id)
+    context.workflow_state.pop("brief_gate")
+    if damage == "null_gate":
+        context.workflow_state["brief_gate"] = None
+    if damage == "generation":
+        context.plan_version += 1
+    await runtime.checkpoints.save(context, "executing")
+    row = await rig.runs.get(rig.id)
+    config = json.loads(row.config_snapshot_json)
+    config.pop("brief_gate_policy_version")
+    config.pop("brief_gate_required")
+    await update_run(rig, status="interrupted", current_stage="interrupted", config_snapshot_json=json.dumps(config))
+    before = dispatch_counts(rig)
+    final = await rig.runtime().execute_run(rig.id)
+    if damage is None:
+        assert final.status is RunStatus.COMPLETED
+        assert rig.counts["plan"] == 1 and rig.counts["tool"] == before[2]
+    else:
+        await assert_failed(rig, final)
+        assert dispatch_counts(rig) == before
 
 
 @pytest.mark.parametrize("field", ["pending_batch", "pending_action"])
 async def test_bg06b_unsettled_replan_intent_fails_before_planning(rig, field):
     def add_pending(context):
+        context.budget_usage.replans = 1
+        context.workflow_state["replan_state"] = {"state": "requested", "trigger_plan_version": context.plan_version, "failures": ["min_evidence"]}
         plan = context.workflow_state["planner_result"]["plan_spec"]
         item = {"task": plan["task_graph"]["nodes"][0], "rubric": {"rubric_id": "intent"}}
         context.workflow_state["coreact"].update(phase="act", **{field: [item] if field == "pending_batch" else item})
@@ -549,6 +813,71 @@ async def test_bg06b_unsettled_replan_intent_fails_before_planning(rig, field):
     await assert_failed(rig, await rig.runtime().execute_run(rig.id))
     assert rig.counts == before
     assert [plan.version for plan in await rows(rig, PlanModel)] == [1]
+
+
+@pytest.mark.parametrize("with_record", [False, True])
+async def test_rel02_no_record_and_zero_evidence_settle_without_fabricating_rows(rig, with_record, monkeypatch):
+    monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_MAX_PARALLEL", 1)
+    original = rig.orchestrator.execute_action
+
+    def execute(state, task):
+        if not with_record:
+            rig.counts["tool"] += 1
+            return False, "no record", None
+        _, _, record = original(state, task)
+        record.evidence = []
+        return True, None, record
+
+    rig.orchestrator.execute_action = execute
+    runtime = rig.runtime()
+    commit = runtime._commit_coreact_step
+
+    async def crash_after_settlement(*args, **kwargs):
+        await commit(*args, **kwargs)
+        raise RunLeaseLost("crash after action settlement")
+
+    runtime._commit_coreact_step = crash_after_settlement
+    await runtime.execute_run(rig.id)
+    restored = await runtime.checkpoints.restore(rig.id)
+    loop = restored.workflow_state["coreact"]
+    assert len(loop["committed_action_attempts"]) == 1
+    settlement = next(iter(loop["attempt_settlements"].values()))
+    assert settlement["l1"] == ("present" if with_record else "not_applicable")
+    assert settlement["l2"] == "not_applicable" and settlement["verdict"]["passed"] is False
+    assert len(await rows(rig, ToolCallModel)) == restored.budget_usage.tool_calls == int(with_record)
+    assert len(restored.workflow_state["state"]["execution_records"]) == int(with_record)
+    assert not await EvidenceRepository(rig.db).list_for_run(rig.id)
+
+
+async def test_rel02_l1_only_recovers_without_second_provider_call(rig, monkeypatch):
+    from deepresearch_agent.persistence.repositories import PlanTaskToolRepository
+
+    monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_MAX_PARALLEL", 1)
+    runtime = rig.runtime()
+
+    async def crash_after_tool_call(context, driver, budget, **kwargs):
+        record = driver.execution_records()[0]
+        call = record.tool_calls[0]
+        repo = PlanTaskToolRepository(rig.db)
+        await repo.prepare_tool_call(tool_call_id=call.tool_call_id, run_id=rig.id, task_id=record.task_id,
+                                    tool_name=call.tool_name, source_mode=call.source_mode, args=call.args)
+        await repo.complete_tool_call(call.tool_call_id, result={
+            "retrieval_results": [item.model_dump(mode="json") for item in record.evidence],
+        })
+        raise RunLeaseLost("legacy process stopped after L1")
+
+    runtime._commit_coreact_step = crash_after_tool_call
+    await runtime.execute_run(rig.id)
+    before = await runtime.checkpoints.restore(rig.id)
+    assert before.workflow_state["coreact"]["pending_action"]
+    assert not before.workflow_state["coreact"]["committed_action_attempts"]
+    await update_run(rig, status="interrupted", current_stage="interrupted")
+    final = await rig.runtime().execute_run(rig.id)
+    assert final.status is RunStatus.COMPLETED
+    assert rig.counts["tool"] == 1
+    assert len(await rows(rig, ToolCallModel)) == final.budget_usage.tool_calls == 1
+    assert len(await EvidenceRepository(rig.db).list_for_run(rig.id)) == 1
+    assert len(final.workflow_state["coreact"]["committed_action_attempts"]) == 1
 
 
 @pytest.mark.parametrize("higher_schema", [False, True])

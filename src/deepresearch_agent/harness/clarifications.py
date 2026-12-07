@@ -344,8 +344,10 @@ def apply_answer(
         return "duplicate", snapshot
 
     request = request_from_config(snapshot)
-    if request is not None and question_id and question_id != request.question_id:
-        return "question_mismatch", snapshot
+    if request is not None:
+        legacy_single = REQUEST_KEY not in snapshot and request.question_id == "clar_legacy" and request.revision == 1 and not entries
+        if question_id != request.question_id and (question_id is not None or not legacy_single):
+            return "question_mismatch", snapshot
     # For legacy requests without a counter, infer it before clearing pending.
     state = clarification_state(snapshot)
     answer = ClarificationAnswer(

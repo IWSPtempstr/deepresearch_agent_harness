@@ -24,28 +24,33 @@ class PlanTaskToolRepository:
         self.database = database
 
     async def save_plan(self, *, run_id: str, plan_id: str, version: int, status: str, plan: dict[str, Any], tasks: list[dict[str, Any]], source_mode: str) -> PlanModel:
-        now = utc_now_iso()
         async with self.database.transaction() as session:
-            plan_model = await session.get(PlanModel, plan_id)
-            if plan_model is None:
-                plan_model = PlanModel(plan_id=plan_id, run_id=run_id, version=version, status=status, plan_json=json_text(plan), created_at=now, updated_at=now)
-                session.add(plan_model)
-                await session.flush()
+            return await self.save_plan_in_transaction(session, run_id=run_id, plan_id=plan_id, version=version,
+                                                       status=status, plan=plan, tasks=tasks, source_mode=source_mode)
+
+    @staticmethod
+    async def save_plan_in_transaction(session, *, run_id, plan_id, version, status, plan, tasks, source_mode):
+        now = utc_now_iso()
+        plan_model = await session.get(PlanModel, plan_id)
+        if plan_model is None:
+            plan_model = PlanModel(plan_id=plan_id, run_id=run_id, version=version, status=status, plan_json=json_text(plan), created_at=now, updated_at=now)
+            session.add(plan_model)
+            await session.flush()
+        else:
+            plan_model.version = version
+            plan_model.status = status
+            plan_model.plan_json = json_text(plan)
+            plan_model.updated_at = now
+        for item in tasks:
+            task_model = await session.get(TaskModel, item["task_id"])
+            if task_model is None:
+                # S3：多来源 Run 的 tasks 行按任务通道落账（fallback 为 Run 主通道）。
+                session.add(TaskModel(task_id=item["task_id"], run_id=run_id, plan_id=plan_id, task_type=item["task_type"], source_mode=item.get("source_mode") or source_mode, status=item.get("status", "pending"), task_json=json_text(item), created_at=now, updated_at=now))
             else:
-                plan_model.version = version
-                plan_model.status = status
-                plan_model.plan_json = json_text(plan)
-                plan_model.updated_at = now
-            for item in tasks:
-                task_model = await session.get(TaskModel, item["task_id"])
-                if task_model is None:
-                    # S3：多来源 Run 的 tasks 行按任务通道落账（fallback 为 Run 主通道）。
-                    session.add(TaskModel(task_id=item["task_id"], run_id=run_id, plan_id=plan_id, task_type=item["task_type"], source_mode=item.get("source_mode") or source_mode, status=item.get("status", "pending"), task_json=json_text(item), created_at=now, updated_at=now))
-                else:
-                    task_model.status = item.get("status", task_model.status)
-                    task_model.task_json = json_text(item)
-                    task_model.updated_at = now
-            return plan_model
+                task_model.status = item.get("status", task_model.status)
+                task_model.task_json = json_text(item)
+                task_model.updated_at = now
+        return plan_model
 
     async def prepare_tool_call(self, *, tool_call_id: str, run_id: str, task_id: Optional[str], tool_name: str, source_mode: str, args: dict[str, Any]) -> tuple[ToolCallModel, bool]:
         async with self.database.transaction() as session:
@@ -101,14 +106,18 @@ class EvidenceRepository:
 
     async def upsert(self, data: EvidenceData, *, metadata: Optional[dict[str, Any]] = None) -> EvidenceModel:
         async with self.database.transaction() as session:
-            existing = await session.get(EvidenceModel, data.evidence_id)
-            if existing:
-                return existing
-            from backend.app.tenancy import current_tenant_id
+            return await self.upsert_in_transaction(session, data, metadata=metadata)
 
-            model = EvidenceModel(evidence_id=data.evidence_id, tenant_id=current_tenant_id(), run_id=data.run_id, task_id=data.task_id, tool_call_id=data.tool_call_id, source_mode=data.source_mode.value, provider=data.provider, source_id=data.source_id, title=data.title, summary=data.summary, metadata_json=json_text(metadata or {}), content_hash=data.content_hash, artifact_id=data.artifact_id, score=data.score, created_at=utc_now_iso())
-            session.add(model)
-            return model
+    @staticmethod
+    async def upsert_in_transaction(session, data: EvidenceData, *, metadata=None):
+        existing = await session.get(EvidenceModel, data.evidence_id)
+        if existing:
+            return existing
+        from backend.app.tenancy import current_tenant_id
+
+        model = EvidenceModel(evidence_id=data.evidence_id, tenant_id=current_tenant_id(), run_id=data.run_id, task_id=data.task_id, tool_call_id=data.tool_call_id, source_mode=data.source_mode.value, provider=data.provider, source_id=data.source_id, title=data.title, summary=data.summary, metadata_json=json_text(metadata or {}), content_hash=data.content_hash, artifact_id=data.artifact_id, score=data.score, created_at=utc_now_iso())
+        session.add(model)
+        return model
 
     async def inherit(
         self, base: EvidenceModel, *, run_id: str, evidence_id: str, metadata: dict[str, Any],
@@ -167,16 +176,20 @@ class ContractRepository:
         self.database = database
 
     async def upsert(self, data: ContractCheckData) -> ContractCheckModel:
-        payload = {"observed": data.observed, "explanation": data.explanation, "artifact_refs": data.artifact_refs, "schema_version": data.schema_version}
         async with self.database.transaction() as session:
-            model = await session.get(ContractCheckModel, data.check_id)
-            if model is None:
-                model = ContractCheckModel(check_id=data.check_id, run_id=data.run_id, kind=data.kind, required=int(data.required), threshold_json=json_text(data.threshold) if data.threshold is not None else None, verifier=data.verifier, verifier_version=data.verifier_version, passed=None if data.passed is None else int(data.passed), evidence_json=json_text(payload), created_at=utc_now_iso())
-                session.add(model)
-            else:
-                model.passed = None if data.passed is None else int(data.passed)
-                model.evidence_json = json_text(payload)
-            return model
+            return await self.upsert_in_transaction(session, data)
+
+    @staticmethod
+    async def upsert_in_transaction(session, data: ContractCheckData) -> ContractCheckModel:
+        payload = {"observed": data.observed, "explanation": data.explanation, "artifact_refs": data.artifact_refs, "schema_version": data.schema_version}
+        model = await session.get(ContractCheckModel, data.check_id)
+        if model is None:
+            model = ContractCheckModel(check_id=data.check_id, run_id=data.run_id, kind=data.kind, required=int(data.required), threshold_json=json_text(data.threshold) if data.threshold is not None else None, verifier=data.verifier, verifier_version=data.verifier_version, passed=None if data.passed is None else int(data.passed), evidence_json=json_text(payload), created_at=utc_now_iso())
+            session.add(model)
+        else:
+            model.passed = None if data.passed is None else int(data.passed)
+            model.evidence_json = json_text(payload)
+        return model
 
     async def required_checks_passed(self, run_id: str) -> bool:
         async with self.database.sessions() as session:

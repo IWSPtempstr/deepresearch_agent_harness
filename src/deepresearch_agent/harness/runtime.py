@@ -13,7 +13,7 @@ from deepresearch_agent.harness.checkpoints import CheckpointManager
 from deepresearch_agent.harness.contracts import ContractEvaluator, RunStatus, SourceMode, WorkflowMode
 from deepresearch_agent.harness.evidence import EvidenceLedger
 from deepresearch_agent.harness.event_bus import EventBus
-from deepresearch_agent.harness.errors import RunCancelled
+from deepresearch_agent.harness.errors import AppError, ErrorCode, RunCancelled
 from deepresearch_agent.harness.run_context import RunContext, sources_from_config
 from deepresearch_agent.harness.state_machine import StateMachine
 from deepresearch_agent.persistence.artifact_store import ArtifactStore
@@ -24,7 +24,9 @@ from deepresearch_agent.persistence.repositories import (
 WorkflowFactory = Callable[[RunContext, EventBus], Any]
 
 from deepresearch_agent.harness.runtime_execution import RuntimeExecutionMixin
-from deepresearch_agent.harness.runtime_persistence import RuntimePersistMixin
+from deepresearch_agent.harness.runtime_persistence import RuntimePersistMixin, execution_owner
+from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
+from backend.app.schemas import RunEventCreate
 
 class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
 
@@ -55,7 +57,8 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
         self.checkpoints = CheckpointManager(checkpoint_repository)
         self.evidence_repository = evidence_repository
         self.evidence_ledger = EvidenceLedger(evidence_repository)
-        self.contracts = ContractEvaluator(contract_repository)
+        self.contracts = ContractEvaluator()
+        self.contract_repository = contract_repository
         self.trajectory = trajectory_repository
         self.artifact_store = artifact_store
         self.artifact_repository = artifact_repository
@@ -92,15 +95,18 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
         if restored is not None:
             checkpoint_status = restored.status
             persisted_status = None if run.status == "pausing" else RunStatus(run.status)
+            effective_status = RunStatus(run.current_stage or "queued") if run.status == "pausing" else persisted_status
+            continuation = None if effective_status in self.state_machine.terminal else self._replan_continuation(restored, effective_status)
             if persisted_status is RunStatus.INTERRUPTED:
+                if continuation is None and await self.runs.interrupted_from_replanning(run_id):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "重规划中断缺少可归属的恢复状态")
                 restored.resume_from_status = (
-                    RunStatus.REPLANNING if restored.workflow_state.get("replan_pending")
-                    else self._safe_stage_after(restored.status)
+                    continuation or self._safe_stage_after(restored.status)
                 )
                 # A step-driven loop may still have actions left: resuming must
                 # continue the loop instead of jumping straight to REPORTING.
                 if (
-                    restored.status is RunStatus.EXECUTING
+                    continuation is None and restored.status is RunStatus.EXECUTING
                     and self._coreact_continuation_pending(restored)
                 ):
                     restored.resume_from_status = RunStatus.EXECUTING
@@ -110,25 +116,23 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
                 # 暂停确认与 checkpoint 分开提交，可能出现「Run 已 paused、快照
                 # 仍是旧阶段」。以 Run 行的 pause_resume_status 为准，避免从
                 # queued 重跑已提交阶段。
-                target = config_snapshot.get("pause_resume_status")
+                target = continuation.value if continuation else config_snapshot.get("pause_resume_status")
                 if isinstance(target, str):
                     try:
                         restored.resume_from_status = RunStatus(target)
                     except ValueError:
                         pass
-            elif (
-                checkpoint_status is persisted_status
-                and (
-                    persisted_status is RunStatus.PLANNING
-                    or (persisted_status is RunStatus.REPLANNING
-                        and restored.workflow_state.get("replan_admitted") is True)
-                )
-            ):
+            elif checkpoint_status is persisted_status is RunStatus.PLANNING and continuation is None:
                 # Stage-end planning checkpoint committed before transition/dispatch.
                 restored.status = RunStatus.INTERRUPTED
                 restored.resume_from_status = RunStatus.EXECUTING
             elif persisted_status is not None:
                 restored.status = persisted_status
+                if persisted_status is RunStatus.REPLANNING and continuation is RunStatus.EXECUTING:
+                    restored.status = RunStatus.INTERRUPTED
+                    restored.resume_from_status = continuation
+            elif effective_status is not None:
+                restored.status = effective_status
             if checkpoint_status in {RunStatus.PLANNING, RunStatus.REPLANNING, RunStatus.QUEUED, RunStatus.CONTEXT_BUILDING}:
                 restored.workflow_state["legacy_preexecution_checkpoint"] = True
             restored.cancellation_requested = bool(run.cancellation_requested)
@@ -146,6 +150,10 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
             restored.source_mode = row_primary
             restored.sources = sources_from_config(config_snapshot, row_primary)
             return restored
+        if run.status == RunStatus.REPLANNING or (
+            run.status == RunStatus.INTERRUPTED and await self.runs.interrupted_from_replanning(run_id)
+        ):
+            raise AppError(ErrorCode.CONFIGURATION_INVALID, "重规划缺少可归属的恢复状态")
         message = await self.messages.get(run.trigger_message_id)
         if message is None:
             raise ValueError(f"Run {run_id} 的触发消息不存在")
@@ -169,6 +177,50 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
                 if run.status == "paused" else None
             ),
         )
+
+    @staticmethod
+    def _replan_continuation(context, persisted_status):
+        workflow = context.workflow_state
+        marker = workflow.get("replan_state")
+        legacy = set(workflow) & {"replan_pending", "replan_admitted"}
+        invalid = AppError(ErrorCode.CONFIGURATION_INVALID, "重规划恢复状态无效或代次不匹配")
+        if legacy:
+            if "replan_state" in workflow or len(legacy) != 1 or workflow[next(iter(legacy))] is not True:
+                raise invalid
+            if "replan_pending" in legacy:
+                marker = {"state": "requested", "trigger_plan_version": context.plan_version,
+                          "failures": workflow.get("verification_failures", [])}
+            else:
+                marker = {"state": "admitted", "plan_generation": context.plan_version}
+            for name in legacy:
+                workflow.pop(name)
+            workflow["replan_state"] = marker
+        if marker is None:
+            if RunStatus.REPLANNING in (context.status, persisted_status):
+                raise invalid
+            return None
+        if not isinstance(marker, dict):
+            raise invalid
+        if marker.get("state") == "requested":
+            generation = marker.get("trigger_plan_version")
+            failures = marker.get("failures")
+            if (type(generation) is not int or generation != context.plan_version or generation < 1
+                or context.budget_usage.replans < 1 or not isinstance(failures, list)
+                or not failures or not all(isinstance(item, str) for item in failures)):
+                raise invalid
+            if persisted_status not in {RunStatus.REPLANNING, RunStatus.INTERRUPTED, RunStatus.PAUSED}:
+                raise invalid
+            return RunStatus.REPLANNING
+        if marker.get("state") == "admitted":
+            generation = marker.get("plan_generation")
+            gate = workflow.get("brief_gate")
+            if (type(generation) is not int or generation != context.plan_version or generation < 1
+                or not isinstance(gate, dict) or gate.get("plan_generation") != generation):
+                raise invalid
+            if persisted_status not in {RunStatus.REPLANNING, RunStatus.EXECUTING, RunStatus.INTERRUPTED, RunStatus.PAUSED}:
+                raise invalid
+            return RunStatus.EXECUTING
+        raise invalid
 
     @staticmethod
     def _safe_stage_after(checkpoint_status: RunStatus) -> RunStatus:
@@ -208,18 +260,67 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
         payload: dict[str, Any] | None = None,
     ) -> None:
         self.state_machine.validate(context.status, target)
-        context.status = target
+        source = context.status
         self._attach_prefix_usage(context)
         current_stage = (
             context.resume_from_status.value
             if target is RunStatus.PAUSED and context.resume_from_status is not None
             else target.value
         )
-        await self.runs.update_status(context.run_id, status=target.value, current_stage=current_stage, error_code=error_code, error_message=error_message, usage={"limits": context.budget_limits.model_dump(), "usage": context.budget_usage.model_dump()})
         event_payload = {"status": target.value, "error_code": error_code, **(payload or {})}
         if target is RunStatus.PAUSED:
             event_payload["resume_from_status"] = current_stage
-        await self.events.publish(context.run_id, event_type or "run.stage_changed", stage=target.value, payload=event_payload)
+        usage = {"limits": context.budget_limits.model_dump(), "usage": context.budget_usage.model_dump()}
+        owner = execution_owner.get()
+        if owner is None:
+            await self.runs.update_status(context.run_id, status=target.value, current_stage=current_stage,
+                                          error_code=error_code, error_message=error_message, usage=usage)
+            context.status = target
+            await self.events.publish(context.run_id, event_type or "run.stage_changed", stage=target.value, payload=event_payload)
+            return
+        checkpoint = None
+        async with self.runs.database.transaction() as session:
+            expected_stage = source.value
+            if source is RunStatus.INTERRUPTED and event_type == "run.resumed":
+                # Stage-end planning was durable before its status transition.
+                row = await self.runs.get(context.run_id)
+                if row is not None and row.status in ("planning", "replanning"):
+                    expected_stage = row.status
+            run = await self.runs.fence(session, context.run_id, owner, expected_stage)
+            run.current_stage = current_stage
+            if run.status != "pausing" or target not in {RunStatus.CONTEXT_BUILDING, RunStatus.PLANNING, RunStatus.EXECUTING,
+                                                         RunStatus.REPORTING, RunStatus.VERIFYING, RunStatus.RETRYING}:
+                run.status = target.value
+            run.updated_at = utc_now_iso()
+            run.error_code, run.error_message, run.usage_json = error_code, error_message, json_text(usage)
+            if error_code == ErrorCode.VERIFICATION_FAILED.value:
+                failure = {"stage": source.value, "failures": context.workflow_state.get("verification_failures", [])}
+                event_payload.update(failure_stage=failure["stage"], failures=failure["failures"])
+                run.usage_json = json_text({**usage, "verification_failure": failure})
+                context.workflow_state["verification_failure"] = {**failure, "error_code": error_code, "error_message": error_message}
+            if target is RunStatus.CONTEXT_BUILDING:
+                run.started_at = run.updated_at
+            if target is RunStatus.PAUSED:
+                config = json.loads(run.config_snapshot_json or "{}")
+                config.update(pause_resume_status=current_stage, pause_requested=False, resume_requested=False)
+                run.config_snapshot_json = json_text(config)
+            elif source is RunStatus.PAUSED:
+                config = json.loads(run.config_snapshot_json or "{}")
+                config["resume_requested"] = False
+                run.config_snapshot_json = json_text(config)
+            if self.state_machine.is_terminal(target) or target is RunStatus.PAUSED:
+                if self.state_machine.is_terminal(target):
+                    run.completed_at = run.updated_at
+                checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, target.value, {
+                    **context.model_dump(mode="json"), "status": target.value,
+                })
+            event = await EventRepository.append_in_transaction(session, RunEventCreate(
+                run_id=context.run_id, event_type=event_type or "run.stage_changed", stage=target.value, payload=event_payload,
+            ))
+        context.status = target
+        if checkpoint is not None:
+            context.checkpoint_version = checkpoint.version
+        await self.events.broadcast_committed(event)
 
     async def _pause_at_safe_boundary(self, context: RunContext) -> bool:
         run = await self.runs.get(context.run_id)
@@ -233,12 +334,7 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
         if run is None or (run.status != "pausing" and not pause_requested):
             return False
         context.resume_from_status = context.status
-        # 先持久化续跑阶段，再写暂停状态：两者分开提交时，崩溃窗口内最多是
-        # 「仍在运行但已记录安全阶段」，不会出现「paused 但不知道从哪继续」。
-        await self.runs.set_pause_resume_status(context.run_id, context.resume_from_status.value)
         await self._transition(context, RunStatus.PAUSED, event_type="run.paused")
-        await self.checkpoints.save(context, "paused")
-        await self.runs.clear_pause_request(context.run_id)
         return True
 
     async def _assert_not_cancelled(self, context: RunContext) -> None:

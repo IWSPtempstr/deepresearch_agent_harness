@@ -46,6 +46,7 @@ class TestIntentRows:
         driver.plan_record = plan_record
         # intent 前先持有租约（生产路径：runtime 在 execute_run 入口获取）
         await runtime.runs.acquire_lease(run_id, "owner-a", ttl_seconds=60)
+        await runtime.runs.update_status(run_id, status="executing", current_stage="executing")
         intent = runtime._make_intent_persist(context, driver, owner="owner-a")
         await intent(driver)
 

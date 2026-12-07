@@ -43,6 +43,7 @@ class PendingAction(BaseModel):
     task: Dict[str, Any]  # TaskNode.model_dump()——避免跨层模型耦合
     rubric: Dict[str, Any]  # TaskRubric.model_dump()
     attempt: int = Field(default=1, ge=1)
+    plan_generation: int | None = None
     # 上一次验证失败的定向反馈（attempt=2 时注入执行）
     retry_reason: Optional[str] = None
     guidance: Optional[Dict[str, Any]] = None
@@ -51,6 +52,10 @@ class PendingAction(BaseModel):
     @property
     def action_id(self) -> str:
         return f"action_{self.task.get('task_id', '')}"
+
+    @property
+    def attempt_key(self) -> str:
+        return attempt_key(self.action_id, self.attempt)
 
     @property
     def rubric_id(self) -> str:
@@ -87,6 +92,8 @@ class CoreActLoopState(BaseModel):
     pending_action: Optional[PendingAction] = None
     # T-404：已逐动作提交（行已落库）的动作 id；恢复不得重做。
     committed_action_ids: List[str] = Field(default_factory=list)
+    committed_action_attempts: List[str] = Field(default_factory=list)
+    attempt_settlements: dict[str, dict[str, Any]] = Field(default_factory=dict)
     stop_reason: Optional[str] = None
     done: bool = False
     # 连续无进展计数（验证失败且无新增证据）：达到上限即 ready_to_report
@@ -126,9 +133,10 @@ class CoreActLoopState(BaseModel):
 
     def inflight_items(self) -> List[PendingAction]:
         """当前未提交的 in-flight 动作：pending_batch 优先，旧快照回退 pending_action。"""
-        if self.pending_batch:
-            return list(self.pending_batch)
-        return [self.pending_action] if self.pending_action is not None else []
+        items = list(self.pending_batch)
+        if self.pending_action is not None and self.pending_action not in items:
+            items.append(self.pending_action)
+        return items
 
     def continuation_pending(self) -> bool:
         """是否为"执行中断"型 continuation checkpoint 的判据。"""
@@ -136,6 +144,52 @@ class CoreActLoopState(BaseModel):
 
     def to_workflow_state(self) -> Dict[str, Any]:
         return {COREACT_STATE_KEY: self.model_dump() | {"next_operation": self.next_operation}}
+
+    def seed_attempts(self, records, run_id: str) -> None:
+        from deepresearch_agent.harness.errors import AppError, ErrorCode
+
+        if "committed_action_attempts" in self.model_fields_set:
+            return
+        from deepresearch_agent.agents.multi_agent.core.rubric import StepVerdict
+
+        attempts = {}
+        for record in records:
+            action_id = f"action_{record.task_id}"
+            if action_id not in self.committed_action_ids:
+                continue
+            prefix = f"call-{run_id}-{record.task_id}-a"
+            if any(not call.tool_call_id.startswith(prefix) for call in record.tool_calls):
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "历史工具调用与 Run 身份不一致")
+            suffixes = {call.tool_call_id[len(prefix):] for call in record.tool_calls}
+            review = record.metadata.environment.get("coreact")
+            if len(suffixes) != 1 or not isinstance(review, dict):
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "历史动作缺少可归属的调用或判定")
+            value = next(iter(suffixes))
+            if not value.isdecimal() or int(value) < 1 or review.get("attempt") != int(value):
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "历史动作尝试身份不一致")
+            key = attempt_key(action_id, int(value))
+            if key in attempts:
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "历史结算存在多个记录")
+            try:
+                verdict = StepVerdict.model_validate(review.get("verdict"))
+            except ValueError as exc:
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "历史动作缺少可读回的判定") from exc
+            if verdict.task_id != record.task_id:
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "历史判定与任务身份不一致")
+            verdict.attempt = int(value)
+            attempts[key] = {
+                "plan_generation": record.metadata.environment.get("plan_generation"),
+                "l1": "present", "l2": "present" if record.evidence else "not_applicable",
+                "record_id": record.record_id, "verdict": verdict.model_dump(mode="json"),
+            }
+        if {key.rsplit("#a", 1)[0] for key in attempts} != set(self.committed_action_ids):
+            raise AppError(ErrorCode.CONFIGURATION_INVALID, "无法确认历史动作的已结算尝试")
+        self.committed_action_attempts = sorted(attempts)
+        self.attempt_settlements = attempts
+
+
+def attempt_key(action_id: str, attempt: int) -> str:
+    return f"{action_id}#a{attempt}"
 
 
 def loop_state_from_workflow_state(

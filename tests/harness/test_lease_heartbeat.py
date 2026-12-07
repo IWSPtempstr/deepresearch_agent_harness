@@ -157,7 +157,7 @@ async def test_lease_loss_stops_local_runtime_without_terminal_transition(databa
     original_acquire = runs_repository.acquire_lease
     acquire_calls = {"count": 0}
 
-    async def acquire_then_report_stolen(run_id, owner, *, ttl_seconds=60):
+    async def acquire_then_report_stolen(run_id, owner, *, ttl_seconds=60, expected_stage=None):
         acquire_calls["count"] += 1
         if acquire_calls["count"] > 1:
             # 首次为 execute_run 的初始获取；此后都是心跳续约，模拟已被抢占
@@ -225,7 +225,7 @@ async def test_lease_loss_during_context_build_cancels_build_and_skips_run_count
     original_acquire = runs_repository.acquire_lease
     acquire_calls = {"count": 0}
 
-    async def acquire_then_report_stolen(run_id, owner, *, ttl_seconds=60):
+    async def acquire_then_report_stolen(run_id, owner, *, ttl_seconds=60, expected_stage=None):
         acquire_calls["count"] += 1
         if acquire_calls["count"] > 1:
             return False

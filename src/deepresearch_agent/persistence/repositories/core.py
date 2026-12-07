@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from backend.app.schemas import MessageCreate, RunCreate, RunEventCreate, SessionCreate
@@ -183,9 +183,11 @@ def _new_run_config(snapshot: dict[str, Any]) -> str:
 
 class RunRepository:
     ACTIVE_STATUSES = ("queued", "context_building", "planning", "executing", "reporting", "verifying", "retrying", "replanning", "pausing", "cancelling")
+    NONTERMINAL_STATUSES = ACTIVE_STATUSES + ("interrupted", "paused", "needs_user_input")
 
-    def __init__(self, database: Database):
+    def __init__(self, database: Database, *, broadcast_committed=None):
         self.database = database
+        self.broadcast_committed = broadcast_committed
 
     async def create(self, data: RunCreate) -> RunModel:
         from backend.app.tenancy import current_tenant_id
@@ -234,6 +236,23 @@ class RunRepository:
             result = await session.execute(select(RunModel).where(RunModel.session_id == session_id).order_by(RunModel.created_at.desc()).limit(max(1, min(limit, 200))).offset(max(0, offset)))
             return list(result.scalars())
 
+    @staticmethod
+    async def fence(session, run_id, owner, expected_stage):
+        from deepresearch_agent.harness.errors import RunCancelled, RunLeaseLost
+
+        now = utc_now_iso()
+        guard = [RunModel.run_id == run_id, RunModel.lease_owner == owner, RunModel.lease_expires_at > now]
+        if expected_stage is not None:
+            guard.append(or_(RunModel.status == expected_stage, and_(RunModel.status == "pausing", func.coalesce(RunModel.current_stage, "queued") == expected_stage)))
+        result = await session.execute(update(RunModel).where(*guard, RunModel.cancellation_requested == 0)
+                                       .values(updated_at=RunModel.updated_at))
+        if result.rowcount != 1:
+            run = await session.get(RunModel, run_id)
+            if run and run.lease_owner == owner and run.cancellation_requested:
+                raise RunCancelled("Run 已请求取消")
+            raise RunLeaseLost("Run 租约或执行阶段已改变")
+        return await session.get(RunModel, run_id)
+
     async def update_status(self, run_id: str, *, status: str, current_stage: Optional[str] = None, error_code: Optional[str] = None, error_message: Optional[str] = None, usage: Optional[dict[str, Any]] = None) -> bool:
         """Persist a non-completion transition; completed uses complete_verified()."""
         if status == "completed":
@@ -263,9 +282,14 @@ class RunRepository:
             result = await session.execute(update(RunModel).where(RunModel.run_id == run_id).values(**values))
             return result.rowcount == 1
 
-    async def update_usage(self, run_id: str, usage: dict[str, Any]) -> bool:
+    async def update_usage(self, run_id: str, usage: dict[str, Any], *, owner=None, expected_stage=None) -> bool:
         """Refresh in-flight usage without changing status or clearing errors."""
         async with self.database.transaction() as session:
+            if owner is not None:
+                run = await self.fence(session, run_id, owner, expected_stage)
+                run.usage_json = json_text(usage)
+                run.updated_at = utc_now_iso()
+                return True
             result = await session.execute(
                 update(RunModel)
                 .where(RunModel.run_id == run_id)
@@ -273,10 +297,12 @@ class RunRepository:
             )
             return result.rowcount == 1
 
-    async def complete_verified(self, run_id: str, *, assistant_content: str, usage: dict[str, Any]) -> tuple[MessageModel, bool]:
+    async def complete_verified(self, run_id: str, *, assistant_content: str, usage: dict[str, Any], owner=None,
+                                checkpoint_state=None, broadcast=None) -> tuple[MessageModel, bool]:
         """Atomically enforce required checks, complete Run, and append one assistant message."""
         async with self.database.transaction() as session:
-            run = await session.get(RunModel, run_id)
+            run = (await self.fence(session, run_id, owner, "verifying") if owner is not None
+                   else await session.get(RunModel, run_id))
             if run is None:
                 raise ValueError(f"Run 不存在: {run_id}")
             checks = list((await session.execute(select(ContractCheckModel).where(ContractCheckModel.run_id == run_id, ContractCheckModel.required == 1))).scalars())
@@ -286,19 +312,32 @@ class RunRepository:
             now = utc_now_iso()
             run.status = "completed"
             run.current_stage = "completed"
+            run.error_code = run.error_message = None
             run.usage_json = json_text(usage)
             run.completed_at = now
             run.updated_at = now
-            if existing is not None:
-                return existing, False
-            message = MessageModel(
-                message_id=new_id("msg"), session_id=run.session_id, run_id=run_id,
-                client_message_id=None, role="assistant", content=assistant_content,
-                metadata_json=json_text({"verified": True}), created_at=now,
-            )
-            session.add(message)
-            await session.flush()
-            return message, True
+            if existing is None:
+                existing = MessageModel(
+                    message_id=new_id("msg"), session_id=run.session_id, run_id=run_id,
+                    client_message_id=None, role="assistant", content=assistant_content,
+                    metadata_json=json_text({"verified": True}), created_at=now,
+                )
+                session.add(existing)
+                await session.flush()
+                created = True
+            else:
+                created = False
+            event = None
+            if checkpoint_state is not None:
+                from .trajectory import CheckpointRepository
+
+                await CheckpointRepository.save_in_transaction(session, run_id, "completed", checkpoint_state)
+                event = await EventRepository.append_in_transaction(session, RunEventCreate(
+                    run_id=run_id, event_type="run.completed", stage="completed", payload={"verified": True},
+                ))
+        if event is not None:
+            await self._broadcast(event, broadcast)
+        return existing, created
 
     async def update_model_snapshot(self, run_id: str, snapshot: dict[str, Any]) -> bool:
         async with self.database.transaction() as session:
@@ -307,7 +346,11 @@ class RunRepository:
 
     async def list_recoverable(self) -> list[RunModel]:
         async with self.database.sessions() as session:
-            return list((await session.execute(select(RunModel).where(RunModel.status.in_(self.ACTIVE_STATUSES + ("interrupted",))))).scalars())
+            return list((await session.execute(select(RunModel).where(
+                RunModel.status.in_(self.ACTIVE_STATUSES + ("interrupted",)),
+                RunModel.cancellation_requested == 0,
+                RunModel.lease_owner.is_(None),
+            ))).scalars())
 
     async def count_by_status(self, status: str) -> int:
         """按状态统计 Run 数（T-003：WAITING_RUNS 指标用，worker 扫描轮次内调用）。"""
@@ -316,43 +359,151 @@ class RunRepository:
             return int(result.scalar() or 0)
 
     async def mark_expired_leases_interrupted(self) -> list[str]:
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        async with self.database.transaction() as session:
-            rows = list((await session.execute(select(RunModel).where(
-                RunModel.status.in_(self.ACTIVE_STATUSES),
-                or_(RunModel.lease_expires_at.is_(None), RunModel.lease_expires_at < now),
-            ))).scalars())
-            for run in rows:
-                run.status = "interrupted"
-                run.current_stage = "interrupted"
-                run.lease_owner = None
-                run.lease_expires_at = None
-                run.updated_at = now
-                session.add(RunEventModel(
-                    run_id=run.run_id,
-                    event_type="run.interrupted",
-                    stage="interrupted",
-                    payload_json=json_text({
-                        "reason": "startup_recovery",
-                        "schema_version": EVENT_SCHEMA_VERSION,
-                    }),
-                    schema_version=EVENT_SCHEMA_VERSION,
-                    created_at=now,
+        now = utc_now_iso()
+        expired_or_unowned = or_(RunModel.lease_owner.is_(None), self._expired_at(now))
+        eligible = or_(
+            RunModel.status.in_(self.ACTIVE_STATUSES),
+            and_(RunModel.status.in_(self.NONTERMINAL_STATUSES), RunModel.cancellation_requested == 1),
+        )
+        async with self.database.sessions() as session:
+            candidates = list((await session.execute(select(RunModel).where(eligible, expired_or_unowned))).scalars())
+        interrupted = []
+        for run in candidates:
+            if run.cancellation_requested:
+                await self._cancel_observed(run, require_requested=True)
+                continue
+            async with self.database.transaction() as session:
+                result = await session.execute(update(RunModel).where(
+                    RunModel.run_id == run.run_id, RunModel.status == run.status,
+                    RunModel.lease_owner.is_not_distinct_from(run.lease_owner),
+                    RunModel.lease_expires_at.is_not_distinct_from(run.lease_expires_at),
+                    RunModel.cancellation_requested == 0,
+                    expired_or_unowned,
+                ).values(status="interrupted", current_stage="interrupted", lease_owner=None, lease_expires_at=None, updated_at=now))
+                if result.rowcount != 1:
+                    continue
+                event = await EventRepository.append_in_transaction(session, RunEventCreate(
+                    run_id=run.run_id, event_type="run.interrupted", stage="interrupted",
+                    payload={"reason": "startup_recovery", "previous_stage": run.current_stage if run.status == "pausing" else run.status},
                 ))
-            return [run.run_id for run in rows]
+            await self._broadcast(event)
+            interrupted.append(run.run_id)
+        return interrupted
+
+    async def interrupted_from_replanning(self, run_id: str) -> bool:
+        async with self.database.sessions() as session:
+            event = await session.scalar(select(RunEventModel).where(
+                RunEventModel.run_id == run_id,
+                RunEventModel.event_type.in_(("run.interrupted", "plan.replanning", "plan.revised", "plan.created")),
+            ).order_by(RunEventModel.event_id.desc()).limit(1))
+        return bool(event and (event.event_type == "plan.replanning" or
+                               json.loads(event.payload_json or "{}").get("previous_stage") == "replanning"))
+
+    @staticmethod
+    def _expired_at(now):
+        return or_(RunModel.lease_expires_at.is_(None), RunModel.lease_expires_at <= now)
+
+    async def _broadcast(self, event, override=None) -> None:
+        callback = override or self.broadcast_committed
+        if callback is not None:
+            await callback(event)
+
+    async def _commit_cancel(self, run_id: str, lease_condition, *, require_requested=False, broadcast=None) -> bool:
+        async with self.database.transaction() as session:
+            event = await self._cancel_in_transaction(session, run_id, lease_condition, require_requested=require_requested)
+        if event is None:
+            return False
+        await self._broadcast(event, broadcast)
+        return True
+
+    async def _cancel_in_transaction(self, session, run_id, lease_condition, *, require_requested):
+        now = utc_now_iso()
+        statement = update(RunModel).where(RunModel.run_id == run_id,
+                                           RunModel.status.in_(self.NONTERMINAL_STATUSES), lease_condition)
+        if require_requested:
+            statement = statement.where(RunModel.cancellation_requested == 1)
+        result = await session.execute(statement.values(
+            status="cancelled", current_stage="cancelled", cancellation_requested=1,
+            lease_owner=None, lease_expires_at=None, completed_at=now, updated_at=now,
+            error_code=None, error_message=None,
+        ))
+        if result.rowcount != 1:
+            return None
+        run = await session.get(RunModel, run_id)
+        config = json.loads(run.config_snapshot_json or "{}")
+        config.update(pause_requested=False, resume_requested=False)
+        config.pop("pause_resume_status", None)
+        run.config_snapshot_json = json_text(config)
+        await self._cancelled_checkpoint(session, run, config)
+        return await EventRepository.append_in_transaction(session, RunEventCreate(
+            run_id=run_id, event_type="run.cancelled", stage="cancelled", payload={"status": "cancelled"},
+        ))
+
+    @staticmethod
+    async def _cancelled_checkpoint(session, run, config):
+        from deepresearch_agent.persistence.models import CheckpointModel
+        from .trajectory import CheckpointRepository
+
+        previous = (await session.execute(select(CheckpointModel).where(CheckpointModel.run_id == run.run_id)
+                                          .order_by(CheckpointModel.version.desc()).limit(1))).scalar_one_or_none()
+        state = json.loads(previous.state_json) if previous is not None and CheckpointRepository.verify(previous) else {}
+        if not state:
+            trigger = await session.get(MessageModel, run.trigger_message_id)
+            state = {
+                "run_id": run.run_id, "session_id": run.session_id, "trigger_message_id": run.trigger_message_id,
+                "source_mode": run.source_mode, "workflow_mode": run.workflow_mode,
+                "original_query": trigger.content if trigger else "",
+                "budget_limits": json.loads(run.budget_json or "{}"),
+            }
+        state.update(status="cancelled", config_snapshot=config, cancellation_requested=True, resume_from_status=None)
+        await CheckpointRepository.save_in_transaction(session, run.run_id, "cancelled", state)
+
+    async def _cancel_observed(self, run: RunModel, *, require_requested=False) -> bool:
+        if run.lease_owner is None:
+            condition = RunModel.lease_owner.is_(None)
+        else:
+            condition = and_(RunModel.lease_owner == run.lease_owner,
+                             RunModel.lease_expires_at.is_not_distinct_from(run.lease_expires_at), self._expired_at(utc_now_iso()))
+        return await self._commit_cancel(run.run_id, condition, require_requested=require_requested)
+
+    async def cancel_owned(self, run_id, owner, *, require_requested=False, broadcast=None):
+        return await self._commit_cancel(run_id, and_(RunModel.lease_owner == owner, RunModel.lease_expires_at > utc_now_iso()),
+                                         require_requested=require_requested, broadcast=broadcast)
+
+    async def cancel_or_request(self, run_id):
+        while True:
+            run = await self.get(run_id)
+            if run is None:
+                return "missing"
+            if run.status not in self.NONTERMINAL_STATUSES:
+                return run.status
+            now = utc_now_iso()
+            if run.lease_owner is None or run.lease_expires_at is None or run.lease_expires_at <= now:
+                if await self._cancel_observed(run):
+                    return "cancelled"
+                continue
+            async with self.database.transaction() as session:
+                result = await session.execute(update(RunModel).where(
+                    RunModel.run_id == run_id, RunModel.status.in_(self.NONTERMINAL_STATUSES),
+                    RunModel.lease_owner == run.lease_owner, RunModel.lease_expires_at > utc_now_iso(),
+                ).values(cancellation_requested=1, updated_at=now))
+                if result.rowcount == 1:
+                    return "requested"
 
     async def request_cancel(self, run_id: str) -> bool:
         async with self.database.transaction() as session:
-            result = await session.execute(update(RunModel).where(RunModel.run_id == run_id, RunModel.status.in_(self.ACTIVE_STATUSES + ("paused",))).values(cancellation_requested=1, updated_at=utc_now_iso()))
+            result = await session.execute(update(RunModel).where(RunModel.run_id == run_id, RunModel.status.in_(self.NONTERMINAL_STATUSES)).values(cancellation_requested=1, updated_at=utc_now_iso()))
             return result.rowcount == 1
 
     async def request_pause(self, run_id: str) -> bool:
         """Request a cooperative pause at the next durable stage boundary."""
         async with self.database.transaction() as session:
-            run = await session.get(RunModel, run_id)
             allowed = tuple(status for status in self.ACTIVE_STATUSES if status not in {"pausing", "cancelling"})
-            if run is None or run.status not in allowed:
+            locked = await session.execute(update(RunModel).where(RunModel.run_id == run_id,
+                RunModel.status.in_(allowed), RunModel.cancellation_requested == 0).values(updated_at=RunModel.updated_at))
+            if locked.rowcount != 1:
                 return False
+            run = await session.get(RunModel, run_id)
             snapshot = json.loads(run.config_snapshot_json or "{}")
             snapshot["pause_requested"] = True
             run.config_snapshot_json = json_text(snapshot)
@@ -417,59 +568,25 @@ class RunRepository:
             return True
 
     async def cancel_if_unowned(self, run_id: str) -> bool:
-        """原子取消：仅当没有 worker 持有租约时本地落终态。
+        return await self._commit_cancel(run_id, RunModel.lease_owner.is_(None))
 
-        条件更新把「无租约」与「非终态」放进同一条 UPDATE 的 WHERE，避免
-        SELECT 后再写之间的竞态（SQLite 不支持 SELECT ... FOR UPDATE）。
-        """
-        now = utc_now_iso()
+    async def release_lease_and_cancel_paused(self, run_id: str, owner: str, *, broadcast=None) -> bool:
+        owner_match = RunModel.lease_owner == owner
+        valid = RunModel.lease_expires_at > utc_now_iso()
         async with self.database.transaction() as session:
-            result = await session.execute(
-                update(RunModel)
-                .where(
-                    RunModel.run_id == run_id,
-                    RunModel.lease_owner.is_(None),
-                    RunModel.status.notin_(("completed", "failed", "cancelled", "budget_exhausted")),
-                )
-                .values(
-                    status="cancelled", current_stage="cancelled",
-                    completed_at=now, updated_at=now,
-                )
-            )
-            return result.rowcount == 1
-
-    async def release_lease_and_cancel_paused(self, run_id: str, owner: str) -> bool:
-        """释放租约时原子仲裁：paused + cancellation_requested → cancelled。
-
-        覆盖「worker 检查取消后、释放租约前」到达的取消请求——否则 Run 停在
-        paused，而 paused 不参与恢复扫描，取消会被永久搁置。
-
-        两步都是 owner 条件/状态条件 UPDATE，不依赖 Python 侧读到的旧快照：
-        1) 只有仍持有租约的本实例才能释放（防止清掉接管者的租约）；
-        2) 释放后对「当前已 paused 且已被请求取消」的行落 cancelled。
-        """
-        now = utc_now_iso()
-        async with self.database.transaction() as session:
-            released = await session.execute(
-                update(RunModel)
-                .where(RunModel.run_id == run_id, RunModel.lease_owner == owner)
-                .values(lease_owner=None, lease_expires_at=None, updated_at=now)
-            )
-            if released.rowcount != 1:
-                return False
-            cancelled = await session.execute(
-                update(RunModel)
-                .where(
-                    RunModel.run_id == run_id,
-                    RunModel.status == "paused",
-                    RunModel.cancellation_requested == 1,
-                )
-                .values(
-                    status="cancelled", current_stage="cancelled",
-                    completed_at=now, updated_at=now,
-                )
-            )
-            return cancelled.rowcount == 1
+            # Lock before deciding so a cancel request cannot slip across release.
+            await session.execute(update(RunModel).where(RunModel.run_id == run_id, owner_match)
+                                  .values(updated_at=RunModel.updated_at))
+            event = await self._cancel_in_transaction(session, run_id, and_(
+                owner_match, valid, RunModel.status.in_(("paused", "needs_user_input")),
+            ), require_requested=True)
+            if event is None:
+                await session.execute(update(RunModel).where(RunModel.run_id == run_id, owner_match,
+                    RunModel.cancellation_requested == 0).values(lease_owner=None, lease_expires_at=None, updated_at=utc_now_iso()))
+        if event is None:
+            return False
+        await self._broadcast(event, broadcast)
+        return True
 
     async def latest_paused_for_session(self, session_id: str) -> Optional[RunModel]:
         """Return the latest Run only when it is paused or waiting to pause."""
@@ -501,36 +618,41 @@ class RunRepository:
             return True
 
     async def commit_clarification_wait(
-        self, run_id: str, owner: str, proposed, state: dict[str, Any], *, message: str,
+        self, run_id: str, owner: str, proposed, state: dict[str, Any], *, message: str, broadcast=None,
     ) -> tuple[int, dict[str, Any]]:
         """Fence first, then commit the request, waiting status and checkpoint together."""
         from deepresearch_agent.harness.clarifications import prepare_clarification_request
-        from deepresearch_agent.harness.errors import RunLeaseLost
         from .trajectory import CheckpointRepository
 
         async with self.database.transaction() as session:
             now = utc_now_iso()
-            # This write also locks the row in PostgreSQL and SQLite. A prior
-            # read of lease_owner alone does not fence concurrent takeover.
-            fenced = await session.execute(update(RunModel).where(
-                RunModel.run_id == run_id, RunModel.lease_owner == owner,
-                RunModel.lease_expires_at > now,
-            ).values(updated_at=now))
-            if fenced.rowcount != 1:
-                raise RunLeaseLost("澄清前租约已失效")
-            run = await session.get(RunModel, run_id)
+            run = await self.fence(session, run_id, owner, state["status"])
             snapshot = json.loads(run.config_snapshot_json or "{}")
             prepare_clarification_request(snapshot, proposed)
             stage = "needs_user_input"
             run.config_snapshot_json = json_text(snapshot)
             run.status = run.current_stage = stage
+            run.updated_at = now
             run.error_code = None
             run.error_message = message
             run.usage_json = json_text({"limits": state["budget_limits"], "usage": state["budget_usage"]})
             checkpoint = await CheckpointRepository.save_in_transaction(
                 session, run_id, stage, {**state, "status": stage, "config_snapshot": snapshot},
             )
-            return checkpoint.version, snapshot
+            events = []
+            if broadcast is not None:
+                events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                    run_id=run_id, event_type="run.needs_user_input", stage=stage,
+                    payload={"status": stage, "error_code": None},
+                )))
+                if proposed.source == "brief_gate":
+                    events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                        run_id=run_id, event_type="brief_gate.evaluated", stage=stage,
+                        payload={"decision": "ask_user", "plan_generation": state["plan_version"]},
+                    )))
+        for event in events:
+            await broadcast(event)
+        return checkpoint.version, snapshot
 
     async def record_clarification_answer(
         self, run_id: str, *,
@@ -566,7 +688,7 @@ class RunRepository:
                         "client_clarification_id 已被不同的回答内容使用",
                     )
                 return "duplicate", existing_answer.message_id or ""
-            if run.status != "needs_user_input":
+            if run.status != "needs_user_input" or run.cancellation_requested:
                 return "not_waiting", ""
             outcome, updated = apply_answer(
                 snapshot, clarification_id=clarification_id, content=content,
@@ -602,7 +724,6 @@ class RunRepository:
             run.config_snapshot_json = json_text(updated)
             run.status = "queued"
             run.current_stage = "queued"
-            run.cancellation_requested = 0
             run.error_code = None
             run.error_message = None
             run.updated_at = utc_now_iso()
@@ -610,21 +731,20 @@ class RunRepository:
 
     async def resume(self, run_id: str) -> bool:
         async with self.database.transaction() as session:
+            await session.execute(update(RunModel).where(RunModel.run_id == run_id).values(updated_at=RunModel.updated_at))
             run = await session.get(RunModel, run_id)
-            if run is None:
+            if run is None or run.cancellation_requested:
                 return False
             snapshot = json.loads(run.config_snapshot_json or "{}")
             pending_pause = bool(snapshot.get("pause_requested"))
-            if run.status not in {"interrupted", "needs_user_input", "paused", "pausing"} and not pending_pause:
+            if run.status == "needs_user_input":
+                return False
+            if run.status not in {"interrupted", "paused", "pausing"} and not pending_pause:
                 return False
             snapshot["pause_requested"] = False
             # Interrupted Runs keep their marker until Harness loads the latest
-            # checkpoint and selects the safe continuation stage. Clarification
-            # resumes intentionally rebuild context from queued.
-            if run.status == "needs_user_input":
-                run.status = "queued"
-                run.current_stage = "queued"
-            elif run.status == "paused":
+            # checkpoint and selects the safe continuation stage.
+            if run.status == "paused":
                 # 一次性授权：重复的唤醒信号不得把仍处于 paused 的 Run 自动续跑。
                 snapshot["resume_requested"] = True
             elif run.status == "pausing":
@@ -632,19 +752,26 @@ class RunRepository:
                 # pause lets that same task continue without scheduling a
                 # second Runtime or waiting for a checkpoint boundary.
                 run.status = run.current_stage or "queued"
-            run.cancellation_requested = 0
             run.error_code = None
             run.error_message = None
             run.config_snapshot_json = json_text(snapshot)
             run.updated_at = utc_now_iso()
             return True
 
-    async def acquire_lease(self, run_id: str, owner: str, *, ttl_seconds: int = 60) -> bool:
+    async def acquire_lease(self, run_id: str, owner: str, *, ttl_seconds: int = 60, expected_stage=None) -> bool:
         now = datetime.now(timezone.utc)
         now_text = now.isoformat().replace("+00:00", "Z")
         expires = (now + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z")
         async with self.database.transaction() as session:
-            result = await session.execute(update(RunModel).where(RunModel.run_id == run_id, or_(RunModel.lease_owner.is_(None), RunModel.lease_expires_at < now_text, RunModel.lease_owner == owner)).values(lease_owner=owner, lease_expires_at=expires, updated_at=now_text))
+            statement = update(RunModel).where(RunModel.run_id == run_id, RunModel.status.in_(self.NONTERMINAL_STATUSES),
+                                                RunModel.cancellation_requested == 0)
+            if expected_stage is not None:
+                statement = statement.where(RunModel.lease_owner == owner, RunModel.lease_expires_at > now_text,
+                    or_(RunModel.status == expected_stage, and_(RunModel.status == "pausing", RunModel.current_stage == expected_stage)))
+            else:
+                statement = statement.where(or_(RunModel.lease_owner.is_(None), self._expired_at(now_text),
+                                                RunModel.lease_owner == owner))
+            result = await session.execute(statement.values(lease_owner=owner, lease_expires_at=expires, updated_at=now_text))
             return result.rowcount == 1
 
     async def release_lease(self, run_id: str, owner: str) -> bool:
@@ -658,10 +785,14 @@ class EventRepository:
         self.database = database
 
     async def append(self, data: RunEventCreate) -> RunEventModel:
-        model = RunEventModel(run_id=data.run_id, event_type=data.event_type, stage=data.stage, payload_json=json_text({**data.payload, "schema_version": EVENT_SCHEMA_VERSION}), schema_version=EVENT_SCHEMA_VERSION, created_at=utc_now_iso())
         async with self.database.transaction() as session:
-            session.add(model)
-            await session.flush()
+            return await self.append_in_transaction(session, data)
+
+    @staticmethod
+    async def append_in_transaction(session, data: RunEventCreate) -> RunEventModel:
+        model = RunEventModel(run_id=data.run_id, event_type=data.event_type, stage=data.stage, payload_json=json_text({**data.payload, "schema_version": EVENT_SCHEMA_VERSION}), schema_version=EVENT_SCHEMA_VERSION, created_at=utc_now_iso())
+        session.add(model)
+        await session.flush()
         return model
 
     async def list_after(self, run_id: str, *, after_event_id: int = 0, limit: int = 500) -> list[RunEventModel]:

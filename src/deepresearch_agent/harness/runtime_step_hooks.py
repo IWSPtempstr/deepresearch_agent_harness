@@ -5,7 +5,8 @@ import json
 from typing import Any
 from deepresearch_agent.harness.budgets import BudgetManager
 from deepresearch_agent.harness.contracts import RunStatus
-from deepresearch_agent.harness.errors import RunLeaseLost
+from deepresearch_agent.harness.errors import RunCancelled, RunLeaseLost
+from deepresearch_agent.persistence.repositories.utils import utc_now_iso
 from deepresearch_agent.harness.run_context import RunContext
 
 
@@ -16,17 +17,14 @@ class RuntimeStepHooksMixin:
         async def _persist_intent(current_driver: Any) -> None:
             if self.trajectory is None:
                 return
-            if owner:
-                run = await self.runs.get(context.run_id)
-                if run is None or run.lease_owner != owner:
-                    raise RunLeaseLost("租约已易主，放弃 intent 写入")
-            await self._persist_plan(context, current_driver)
-            current_driver.context.budget_usage = budget_holder_usage(context)
-            context.workflow_state = current_driver.snapshot()
-            await self.checkpoints.save(context, "executing")
+            from deepresearch_agent.persistence.repositories import CheckpointRepository
 
-        def budget_holder_usage(ctx):
-            return ctx.budget_usage
+            context.workflow_state = current_driver.snapshot()
+            async with self.runs.database.transaction() as session:
+                await self.runs.fence(session, context.run_id, owner, context.status.value)
+                await self._persist_plan(context, current_driver, session=session)
+                checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, "executing", context.model_dump(mode="json"))
+            context.checkpoint_version = checkpoint.version
 
         return _persist_intent
 
@@ -35,7 +33,10 @@ class RuntimeStepHooksMixin:
 
         async def _lease_held() -> bool:
             run = await self.runs.get(context.run_id)
-            return run is not None and run.lease_owner == owner
+            if run is not None and run.cancellation_requested:
+                raise RunCancelled("Run 已请求取消")
+            return bool(run and run.lease_owner == owner and run.lease_expires_at and run.lease_expires_at > utc_now_iso()
+                        and (run.status == context.status.value or (run.status == "pausing" and (run.current_stage or "queued") == context.status.value)))
 
         return _lease_held
 
@@ -48,23 +49,17 @@ class RuntimeStepHooksMixin:
             # Budget accounting is owned by the runtime; the driver only records
             # what it consumed so far.
             current_driver.context.budget_usage = budget.usage
-            await self._commit_coreact_step(context, current_driver, budget, owner=owner)
             loop = getattr(current_driver, "coreact_loop", None)
             step_index = getattr(loop, "step_index", 0)
+            event = None
             if step_index != last_published_step["value"]:
-                # 同一 step 的崩溃重放（重放走 _persist_execution，不经此回调）
-                # 不会重复发布；这里再按 step_index 防御一次。
-                last_published_step["value"] = step_index
-                await self.events.publish(
-                    context.run_id,
-                    "coreact.step_committed",
-                    stage="executing",
-                    payload={
-                        "step_index": step_index,
-                        "decisions_used": getattr(loop, "decisions_used", 0),
-                        "remaining_tokens": budget.remaining_tokens(),
-                    },
-                )
+                event = {
+                    "step_index": step_index,
+                    "decisions_used": getattr(loop, "decisions_used", 0),
+                    "remaining_tokens": budget.remaining_tokens(),
+                }
+            await self._commit_coreact_step(context, current_driver, budget, owner=owner, step_event=event)
+            last_published_step["value"] = step_index
 
         return _step_commit
 
@@ -96,21 +91,25 @@ class RuntimeStepHooksMixin:
         return _pause_requested
 
     async def _resolve_coreact_pause(self, context: RunContext) -> RunStatus:
-        """Arbitrate pause vs a DB-level cancel: cancellation wins, otherwise pause.
-
-        Returns the terminal/boundary status the run landed in. Resume would
-        clear pause/cancel flags, so a lost cancellation here would be final.
-        """
+        """Suspend at an action boundary, with cancellation taking precedence."""
         run = await self.runs.get(context.run_id)
         if run is not None and run.cancellation_requested:
             context.cancellation_requested = True
+            from deepresearch_agent.harness.runtime_persistence import execution_owner
+
+            if execution_owner.get() is not None:
+                raise RunCancelled("Run 已请求取消")
             if context.status is not RunStatus.CANCELLING:
                 await self._transition(context, RunStatus.CANCELLING, event_type="run.cancelling")
             await self._transition(context, RunStatus.CANCELLED, event_type="run.cancelled")
             return RunStatus.CANCELLED
         context.resume_from_status = RunStatus.EXECUTING
         # 先持久化续跑目标，再写 paused（见 _pause_at_safe_boundary 的崩溃窗口说明）
-        await self.runs.set_pause_resume_status(context.run_id, "executing")
+        from deepresearch_agent.harness.runtime_persistence import execution_owner
+
+        if execution_owner.get() is None:
+            await self.runs.set_pause_resume_status(context.run_id, "executing")
         await self._transition(context, RunStatus.PAUSED, event_type="run.paused")
-        await self.runs.clear_pause_request(context.run_id)
+        if execution_owner.get() is None:
+            await self.runs.clear_pause_request(context.run_id)
         return RunStatus.PAUSED

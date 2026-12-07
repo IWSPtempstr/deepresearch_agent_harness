@@ -93,11 +93,13 @@ def _evidence_summary(value: str | None, *, limit: int = 480) -> str:
 
 def run_dict(run):
     config = json.loads(run.config_snapshot_json or "{}")
+    usage = json.loads(run.usage_json or "{}")
     return {
         "run_id": run.run_id, "session_id": run.session_id, "trigger_message_id": run.trigger_message_id,
         "source_mode": run.source_mode, "workflow_mode": run.workflow_mode, "status": run.status,
-        "current_stage": run.current_stage, "usage": json.loads(run.usage_json or "{}"),
+        "current_stage": run.current_stage, "usage": usage,
         "error_code": run.error_code, "error_message": run.error_message,
+        "verification_failure": usage.get("verification_failure") if run.error_code == "VERIFICATION_FAILED" else None,
         "cancellation_requested": bool(run.cancellation_requested),
         "pause_requested": bool(config.get("pause_requested")), "created_at": run.created_at,
         "started_at": run.started_at, "completed_at": run.completed_at, "updated_at": run.updated_at,

@@ -128,6 +128,21 @@ class PlanExecuteReportDriver(CoreActLoopMixin, CoreActSupportMixin, ReportPipel
             self.report_result = ReportResult.model_validate(payload["report_result"])
         self._repair_pending = bool(payload.get("repair_pending"))
         self.coreact_loop = loop_state_from_workflow_state({"coreact": payload.get("coreact")})
+        raw_loop = payload.get("coreact")
+        if isinstance(raw_loop, dict) and (raw_loop.get("pending_batch") or raw_loop.get("pending_action")):
+            from deepresearch_agent.harness.coreact_state import PendingAction, _pending_action_valid
+
+            try:
+                raw_items = list(raw_loop.get("pending_batch") or [])
+                if raw_loop.get("pending_action") is not None:
+                    raw_items.append(raw_loop["pending_action"])
+                pending = [PendingAction.model_validate(item) for item in raw_items]
+            except (TypeError, ValueError) as exc:
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "在途动作身份无法识别") from exc
+            if self.coreact_loop is None or any(not _pending_action_valid(item) for item in pending):
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "在途动作身份无法识别")
+        if self.coreact_loop is not None:
+            self.coreact_loop.seed_attempts(self.state.execution_records, self.context.run_id)
 
     async def plan(self, failures: list[str] | None = None) -> None:
         if self.requires_brief_gate and (self.context.status is RunStatus.REPLANNING or failures):

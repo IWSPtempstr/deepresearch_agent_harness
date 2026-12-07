@@ -49,10 +49,10 @@ class RunService:
         event_fanout=None,
     ):
         self.database = database
-        self.runs = RunRepository(database)
         self.messages = MessageRepository(database)
         self.events = EventRepository(database)
         self.event_bus = EventBus(self.events, fanout=event_fanout)
+        self.runs = RunRepository(database, broadcast_committed=self.event_bus.broadcast_committed)
         self.artifact_store = ArtifactStore(artifact_root)
         self._external_factory = workflow_factory
         self._router = None if workflow_factory else create_default_router()
@@ -359,38 +359,20 @@ class RunService:
         return run_ids
 
     async def cancel(self, run_id: str) -> bool:
-        requested = await self.runs.request_cancel(run_id)
-        if not requested:
-            return False
+        outcome = await self.runs.cancel_or_request(run_id)
+        if outcome != "requested":
+            return outcome == "cancelled"
         mark_run_cancelled(run_id)
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             task.cancel()
             return True
-        if self.queue is not None:
-            # BC-02：检查租约与写终态必须原子。行锁内若发现远端 worker 已持有
-            # 租约，则只保留 cancellation_requested，由 worker 确认；否则本地
-            # 安全落 cancelled（queued/paused/无执行权）。
-            if await self.runs.cancel_if_unowned(run_id):
-                await self.event_bus.publish(
-                    run_id, "run.cancelled", stage="cancelled", payload={"status": "cancelled"},
-                )
-            else:
-                current = await self.runs.get(run_id)
-                await self.event_bus.publish(
-                    run_id, "run.cancel_requested",
-                    stage=(current.current_stage if current else None) or "cancelling",
-                    payload={"status": current.status if current else "cancelling", "reason": "remote_worker_owns_lease"},
-                )
-            return True
         run = await self.runs.get(run_id)
-        if run is not None:
-            await self.runs.clear_pause_request(run_id)
-            await self.runs.update_status(
-                run_id, status="cancelled", current_stage="cancelled",
-                usage=json.loads(run.usage_json or "{}"),
+        if run is not None and run.status in self.runs.NONTERMINAL_STATUSES:
+            await self.event_bus.publish(
+                run_id, "run.cancel_requested", stage=run.current_stage or "cancelling",
+                payload={"status": run.status, "reason": "remote_worker_owns_lease"},
             )
-            await self.event_bus.publish(run_id, "run.cancelled", stage="cancelled", payload={"status": "cancelled"})
         return True
 
     async def pause(self, run_id: str) -> bool:

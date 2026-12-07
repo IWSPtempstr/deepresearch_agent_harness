@@ -398,6 +398,8 @@ async def test_report_consistency_failure_repairs_then_reverifies(database, tmp_
     _, run = await create_run(database)
     result = await build_runtime(database, tmp_path, lambda ctx, events=None: ConsistencyRepairDriver(ctx)).execute_run(run.run_id)
     assert result.status is RunStatus.COMPLETED
+    stored = await RunRepository(database).get(run.run_id)
+    assert stored.error_code is stored.error_message is None
     events = await EventRepository(database).list_after(run.run_id)
     retry = next(event for event in events if event.event_type == "run.retrying")
     retry_payload = json.loads(retry.payload_json)
@@ -414,11 +416,35 @@ async def test_report_consistency_exhaustion_fails_with_clear_reason(database, t
     assert result.status is RunStatus.FAILED
     stored = await RunRepository(database).get(run.run_id)
     assert "自动修复 2 次后仍未通过" in stored.error_message
+    assert stored.error_code == "VERIFICATION_FAILED"
+    assert result.workflow_state["verification_failure"]["stage"] == "verifying"
+    from backend.app.api.v1.runs import run_dict
+
+    assert run_dict(stored)["verification_failure"] == {"stage": "verifying", "failures": ["report_consistency"]}
     events = await EventRepository(database).list_after(run.run_id)
+    failed = next(event for event in events if event.event_type == "run.failed")
+    assert json.loads(failed.payload_json)["failures"] == ["report_consistency"]
     verification_payloads = [json.loads(event.payload_json) for event in events if event.event_type == "verification.completed"]
     assert verification_payloads[-1]["attempts_exhausted"] is True
     assert verification_payloads[-1]["attempt"] == verification_payloads[-1]["max_attempts"] == 2
     assert json.loads(stored.usage_json)["usage"]["task_retries"] == 2
+
+
+async def test_rel05_verifier_exception_preserves_its_error_code(database, tmp_path):
+    from deepresearch_agent.harness.errors import AppError, ErrorCode
+
+    _, run = await create_run(database)
+    runtime = build_runtime(database, tmp_path, lambda ctx, events=None: FakeDriver(ctx))
+
+    async def unavailable(**kwargs):
+        raise AppError(ErrorCode.PERSISTENCE_FAILED, "验证结果保存失败")
+
+    runtime.contracts.evaluate = unavailable
+    result = await runtime.execute_run(run.run_id)
+    assert result.status is RunStatus.FAILED
+    stored = await RunRepository(database).get(run.run_id)
+    assert stored.error_code == "PERSISTENCE_FAILED"
+    assert await ContractRepository(database).list_for_run(run.run_id) == []
 
 
 @pytest.mark.asyncio

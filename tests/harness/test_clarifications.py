@@ -91,7 +91,7 @@ def test_request_answer_roundtrip_and_actual_questions():
     assert public_view(request_from_config(snapshot))["questions"] == request.questions
 
     outcome, snapshot = apply_answer(
-        snapshot, clarification_id="c1", content="主体是阶段4 API", created_at="t1",
+        snapshot, clarification_id="c1", content="主体是阶段4 API", question_id=request.question_id, created_at="t1",
     )
     assert outcome == "recorded"
     assert parse_answers(snapshot)[0].content == "主体是阶段4 API"
@@ -104,7 +104,7 @@ def test_answer_idempotency_conflict_and_revision():
     request = build_request({}, questions=["Q?"], source="brief", now="t0")
     snapshot = {}
     store_request(snapshot, request)
-    _, snapshot = apply_answer(snapshot, clarification_id="c1", content="A", created_at="t1")
+    _, snapshot = apply_answer(snapshot, clarification_id="c1", content="A", question_id=request.question_id, created_at="t1")
     outcome, same = apply_answer(snapshot, clarification_id="c1", content="A", created_at="t2")
     assert outcome == "duplicate" and same["clarifications"] == snapshot["clarifications"]
     outcome, _ = apply_answer(snapshot, clarification_id="c1", content="B", created_at="t2")
@@ -141,7 +141,7 @@ def test_driver_merges_run_answers_into_state_snapshot():
     request = build_request({}, questions=["Q?"], source="brief", now="t0")
     snapshot = {}
     store_request(snapshot, request)
-    _, snapshot = apply_answer(snapshot, clarification_id="c1", content="A", created_at="t1")
+    _, snapshot = apply_answer(snapshot, clarification_id="c1", content="A", question_id=request.question_id, created_at="t1")
     context = RunContext(
         run_id="run-driver-merge", session_id="ses", trigger_message_id="msg",
         source_mode=SourceMode.GRAPHRAG, workflow_mode=WorkflowMode.PLAN_EXECUTE_REPORT,
@@ -155,6 +155,9 @@ def test_legacy_question_falls_back_to_readonly_request():
     snapshot = {"clarification_question": "旧 Run 的通用提示"}
     request = request_from_config(snapshot)
     assert request.question_id == "clar_legacy" and request.questions == ["旧 Run 的通用提示"]
+    outcome, updated = apply_answer(snapshot, clarification_id="legacy", content="回答", created_at="t1")
+    assert outcome == "recorded"
+    assert parse_answers(updated)[0].question_id == "clar_legacy"
 
 
 # ---------- Run 行：原子记录与幂等 ----------
@@ -209,7 +212,7 @@ async def test_context_builder_consumes_answer_and_stops_reasking(database):
 
     snapshot = context.config_snapshot
     _, snapshot = apply_answer(
-        snapshot, clarification_id="c1", content="要继续讨论第 4 阶段的 API 权限", created_at="t1",
+        snapshot, clarification_id="c1", content="要继续讨论第 4 阶段的 API 权限", question_id=request.question_id, created_at="t1",
     )
     resumed = _context(run, message)
     resumed.config_snapshot.update(snapshot)
@@ -242,7 +245,7 @@ def test_brief_builder_does_not_reblock_after_answer():
     request = build_request({}, questions=["请明确目标读者与时间范围"], source="brief", now="t0")
     snapshot = {}
     store_request(snapshot, request)
-    _, snapshot = apply_answer(snapshot, clarification_id="c1", content="面向工程团队，近两年", created_at="t1")
+    _, snapshot = apply_answer(snapshot, clarification_id="c1", content="面向工程团队，近两年", question_id=request.question_id, created_at="t1")
     answered.context_snapshot = {"clarifications": snapshot["clarifications"]}
     result = builder.generate_plan(answered)
     assert result.plan_spec is not None

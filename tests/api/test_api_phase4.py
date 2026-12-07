@@ -333,6 +333,10 @@ def test_clarification_resumes_same_run(client):
     detail = client.get(f"/api/v1/runs/{run_id}").json()
     assert detail["clarification"]["questions"] == ["请明确主体？", "时间范围？"]
     assert detail["clarification"]["status"] == "pending"
+    assert client.post(f"/api/v1/runs/{run_id}/resume").status_code == 409
+
+    missing = client.post(f"/api/v1/runs/{run_id}/clarifications", json={"content": "没有问题编号"})
+    assert missing.status_code == 409
 
     wrong = client.post(f"/api/v1/runs/{run_id}/clarifications", json={
         "content": "主体是阶段4 API", "question_id": "other",

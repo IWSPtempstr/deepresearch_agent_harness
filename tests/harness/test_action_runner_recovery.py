@@ -184,7 +184,8 @@ class TestCrashRecovery:
         assert len(calls) == 2 and len(evidence) == 2
         assert {call.status for call in calls} == {"completed"}
 
-    async def test_crash_between_rows_and_checkpoint_replays_with_stable_tool_id(self, database, tmp_path):
+    async def test_failed_checkpoint_rolls_back_settlement_and_replays_with_stable_tool_id(self, database, tmp_path, monkeypatch):
+        from deepresearch_agent.persistence.repositories import CheckpointRepository
         """行已落库、checkpoint 未更新的真实危险窗口：恢复重放同一动作时，
         稳定 tool_call_id（(run_id, task_id, attempt) 派生）保证行幂等——
         不产生重复 tool 行、不重复计费；外部调用重复一次（不承诺 exactly-once）。"""
@@ -202,22 +203,24 @@ class TestCrashRecovery:
         runtime_a = make_runtime(
             database, tmp_path, lambda context, events: make_driver(context, orchestrator_a),
         )
-        # 在"动作行已持久化、checkpoint 尚未写"的窗口注入崩溃：
+        # 在事务内写入动作行、尚未写 checkpoint 时注入崩溃：
         # executing 阶段的 save 次序 = intent(1) → 动作提交(2) → 批次收尾(3)…；
         # （此前还有 context_building/planning 阶段的 save，不计入）
-        original_save = runtime_a.checkpoints.save
+        original_save = CheckpointRepository.save_in_transaction
         executing_saves = {"n": 0}
 
-        async def save_then_die(context, stage):
+        async def save_then_die(session, run_id, stage, state):
             if stage == "executing":
                 executing_saves["n"] += 1
                 if executing_saves["n"] == 2:
-                    raise RunLeaseLost("crash: rows persisted, checkpoint stale")
-            return await original_save(context, stage)
+                    raise RunLeaseLost("crash before settlement commit")
+            return await original_save(session, run_id, stage, state)
 
-        runtime_a.checkpoints.save = save_then_die
+        monkeypatch.setattr(CheckpointRepository, "save_in_transaction", staticmethod(save_then_die))
         await runtime_a.execute_run(run_id)
         assert external_calls == ["plan_1"]  # 崩溃前外部调用已发生
+        _, _, calls, evidence = await stored_rows(database, run_id)
+        assert not calls and not evidence
 
         llm_b = ScriptedLLM([action_by_id("plan_1", "检索增强 基础概念"), ready()])
         orchestrator_b = FakeOrchestrator(llm_b)
@@ -240,9 +243,8 @@ class TestCrashRecovery:
         assert len(calls) == 1 and len(evidence) == 1
         run_row = await RunRepository(database).get(run_id)
         usage = json.loads(run_row.usage_json or "{}")
-        # 计费跟随首次行写入且不重复：该窗口内的内存计费随崩溃丢失（低估），
-        # 重放按既有行不再计费（不双重计费）——与"不承诺恰好一次"一致。
-        assert usage.get("usage", {}).get("tool_calls", 0) <= 1
+        # 写入失败时计费和行一起回滚，重放成功后只扣一次。
+        assert usage.get("usage", {}).get("tool_calls", 0) == 1
         counts = await count_all_events(database, run_id)
         assert counts.get("tool.completed") == 1  # 不重复发布
 
@@ -301,7 +303,8 @@ class TestCrashRecovery:
 
 
 class TestRetryCrashRecovery:
-    async def test_crash_during_retry_replays_retry_cursor(self, database, tmp_path):
+    @pytest.mark.parametrize("legacy", [False, True])
+    async def test_crash_during_retry_replays_retry_cursor(self, database, tmp_path, legacy):
         """retry 中崩溃：修正游标（attempt=2）已持久化——恢复重放重试动作而非重新决策。"""
         run_id = await create_run(database)
         external_calls: list[str] = []
@@ -368,6 +371,15 @@ class TestRetryCrashRecovery:
         assert state.pending_action is not None
         assert state.pending_action.attempt == 2
         assert "检索增强 修正后查询" in str(state.pending_action.task.get("parameters", {}).get("query", ""))
+        assert state.committed_action_attempts == ["action_plan_1#a1"]
+        if legacy:
+            latest = await CheckpointRepository(database).latest(run_id)
+            snapshot = json.loads(latest.state_json)
+            loop = snapshot["workflow_state"]["coreact"]
+            loop.pop("committed_action_attempts")
+            loop.pop("attempt_settlements")
+            loop["pending_action"].pop("plan_generation")
+            await CheckpointRepository(database).save(run_id, "executing", snapshot)
 
         # 恢复：重放重试动作（不走 controller），然后 ready 收尾
         llm_b = ScriptedLLM([ready("重放完成")])
@@ -386,6 +398,7 @@ class TestRetryCrashRecovery:
         run_row = await RunRepository(database).get(run_id)
         usage = json.loads(run_row.usage_json or "{}")
         assert usage.get("usage", {}).get("task_retries") == 1
+        assert final_context.workflow_state["coreact"]["committed_action_attempts"] == ["action_plan_1#a1", "action_plan_1#a2"]
 
 
 class TestBatchCursorValidation:

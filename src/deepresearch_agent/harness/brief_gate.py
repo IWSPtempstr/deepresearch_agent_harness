@@ -90,25 +90,27 @@ def _candidate(driver: Any) -> PlanSpec:
 def _check_sources(context: RunContext, brief: ResearchBrief, plan: PlanSpec) -> None:
     if plan.source_mode != context.source_mode.value or brief.effective_sources != context.effective_sources:
         raise AppError(ErrorCode.SOURCE_POLICY_VIOLATION, "Brief Gate：研究需求或计划与冻结来源不一致")
+    for node in plan.task_graph.nodes:
+        validate_action_admission(context, node)
+
+
+def validate_action_admission(context: RunContext, node) -> None:
     apis = context.config_snapshot.get("web_apis")
     if apis is not None and not isinstance(apis, dict):
         raise _invalid("Brief Gate：web_apis 必须是配置对象")
-    for node in plan.task_graph.nodes:
-        # Current policy admits only retrieval tools. Do not waive the admission
-        # check for an explicitly effectful task merely because it has a key.
-        args = node.parameters
-        if args.get("side_effect") or args.get("read_only") is False:
-            expected = f"call-{context.run_id}-{node.task_id}-a{node.attempt}"
-            if args.get("provider_idempotency_key") != expected:
-                raise _invalid("Brief Gate：外部副作用任务缺少有效的 provider_idempotency_key")
+    if node.parameters.get("side_effect") or node.parameters.get("read_only") is False:
+        raise _invalid("Brief Gate：v1 禁止派发有外部副作用的任务")
+    try:
         source = SourceMode(node.source_mode)
-        api = SourcePolicy.TOOL_API.get(node.task_type)
-        if (
-            source not in context.effective_sources
-            or node.task_type not in SourcePolicy.SOURCE_TASK_TYPES[source]
-            or (api and apis is not None and apis.get(api) is not True)
-        ):
-            raise AppError(ErrorCode.SOURCE_POLICY_VIOLATION, "Brief Gate：任务来源或工具超出冻结策略")
+    except ValueError as exc:
+        raise AppError(ErrorCode.SOURCE_POLICY_VIOLATION, "Brief Gate：任务来源无效") from exc
+    api = SourcePolicy.TOOL_API.get(node.task_type)
+    if (
+        source not in context.effective_sources
+        or node.task_type not in SourcePolicy.SOURCE_TASK_TYPES[source]
+        or (source is SourceMode.WEB and api and apis is not None and apis.get(api) is False)
+    ):
+        raise AppError(ErrorCode.SOURCE_POLICY_VIOLATION, "Brief Gate：任务来源或工具超出冻结策略")
 
 
 def evaluate_brief_gate(context: RunContext, driver: Any) -> dict[str, Any]:
@@ -164,14 +166,24 @@ def _legacy_midflight(context: RunContext, driver: Any) -> bool:
     ):
         return False
     state = driver.coreact_loop
-    return bool(
-        context.status in {RunStatus.REPORTING, RunStatus.VERIFYING}
-        or driver.state.execution_records
-        or (state and (
-            state.inflight_items() or state.phase in {"act", "verify", "done"}
-            or state.done or state.step_index > 0 or state.decisions_used > 0 or state.committed_action_ids
-        ))
-    )
+    if context.plan_version < 1:
+        return False
+    plan = driver.state.plan
+    nodes = {node.task_id: node for node in plan.task_graph.nodes} if isinstance(plan, PlanSpec) else {}
+    previous_generation = getattr(plan, "version", None)
+    return any(
+        record.session_id == context.session_id and record.task_id in nodes and record.tool_calls
+        and record.metadata.environment.get("plan_generation", previous_generation) == context.plan_version
+        and all(call.tool_call_id.startswith(f"call-{context.run_id}-{record.task_id}-a") for call in record.tool_calls)
+        for record in driver.state.execution_records
+    ) or bool(state and any(
+        item.task.get("task_id") in nodes and (item.plan_generation if item.plan_generation is not None else previous_generation) == context.plan_version
+        for item in state.inflight_items()
+    )) or bool(state and any(
+        settlement.get("plan_generation") == context.plan_version and key in state.committed_action_attempts
+        and key.rsplit("#a", 1)[0].removeprefix("action_") in nodes
+        for key, settlement in state.attempt_settlements.items()
+    ))
 
 
 def classify_brief_gate_execution_state(context: RunContext, driver: Any) -> ExecutionAdmission:
@@ -215,15 +227,20 @@ def guard_replanning(context: RunContext, driver: Any) -> None:
     raw = context.workflow_state.get("coreact") or {}
     # Include the raw cursor: restoration may filter a malformed pending action,
     # which is not evidence that the external dispatch never happened.
-    pending = [item.task for item in loop.inflight_items()] if loop else []
+    from deepresearch_agent.harness.coreact_state import attempt_key
+
+    pending = [item.model_dump() for item in loop.inflight_items()] if loop else []
     if not isinstance(raw, dict) or not isinstance(raw.get("pending_batch", []), list):
         raise _invalid("Brief Gate：无法确认在途动作已结算")
     raw_items = list(raw.get("pending_batch", []))
     if raw.get("pending_action") is not None:
         raw_items.append(raw["pending_action"])
     for item in raw_items:
-        pending.append(item.get("task", {}) if isinstance(item, dict) else {})
-    committed = set(loop.committed_action_ids if loop else ())
-    for task in pending:
-        if not isinstance(task, dict) or not task.get("task_id") or f"action_{task['task_id']}" not in committed:
+        pending.append(item)
+    committed = set(loop.committed_action_attempts if loop else ())
+    for item in pending:
+        task = item.get("task") if isinstance(item, dict) else None
+        attempt = item.get("attempt", 1) if isinstance(item, dict) else None
+        if (not isinstance(task, dict) or not task.get("task_id") or type(attempt) is not int
+            or attempt_key(f"action_{task['task_id']}", attempt) not in committed):
             raise _invalid("Brief Gate：可能已派发的动作尚未结算，不能重新规划")

@@ -13,6 +13,8 @@ import json
 import logging
 from typing import Any
 from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionRecord
+from deepresearch_agent.harness.brief_gate import validate_action_admission
+from deepresearch_agent.harness.errors import AppError, ErrorCode, RunCancelled
 from deepresearch_agent.agents.multi_agent.core.plan_spec import PlanSpec, TaskNode
 from deepresearch_agent.agents.multi_agent.core.rubric import TaskRubric
 from deepresearch_agent.harness.action_models import (
@@ -33,6 +35,7 @@ from deepresearch_agent.harness.coreact_state import (
     CoreActLoopState,
     CoreActPaused,
     PendingAction,
+    attempt_key,
 )
 from deepresearch_agent.harness.coreact_verifier import CoreActVerifier, StepVerdict
 from deepresearch_agent.config.settings import (
@@ -113,7 +116,7 @@ class CoreActLoopMixin:
             return remaining > REPORT_RESERVED_TOKENS + VERIFICATION_RESERVED_TOKENS + 1000
 
         def verify_action(action: BatchAction, records: list[ExecutionRecord], executed_queries: set[str]) -> StepVerdict:
-            return verifier.verify(
+            verdict = verifier.verify(
                 rubric=action.rubric, task=action.task,
                 records=records,
                 ledger_ids=self._coreact_ledger_ids(),
@@ -123,10 +126,15 @@ class CoreActLoopMixin:
                 semantic_fn=semantic_fn,
                 semantic_budget_gate=semantic_budget_gate,
             )
+            verdict.attempt = action.attempt
+            if not any(record.evidence for record in records):
+                verdict.passed = False
+                verdict.retry_reason = verdict.retry_reason or "no_evidence"
+            return verdict
 
         for _ in range(max_decisions + 1):
             if self.context.cancellation_requested:
-                raise RuntimeError("coreact 在动作边界检测到取消")
+                raise RunCancelled("coreact 在动作边界检测到取消")
             if self.lease_probe is not None and not await self.lease_probe():
                 # T-016 fencing：租约已易主，静默让位（接管者驱动后续状态）
                 from deepresearch_agent.harness.errors import RunLeaseLost
@@ -164,33 +172,15 @@ class CoreActLoopMixin:
 
             # Durable pending actions resume as-is: replay the whole uncommitted
             # in-flight batch (T-404：pending_batch + 单动作 pending_action 兼容)
-            # without a fresh controller decision or admission.
+            # without a fresh controller decision. Source policy still applies.
             guidance = None  # RG-02/03：本步指导 rubric（fresh 决策分支构建）
             pre_verdicts: dict[str, Any] = {}  # RG-03：动作前判定（恢复重放亦还原）
             inflight = self.coreact_loop.inflight_items() if self.coreact_loop.phase in {"act", "verify"} else []
             if inflight:
-                # 防御：pending_batch 中已提交的项是游标不一致（主机制是 commit 时
-                # 收缩游标）——跳过防重放。pending_action 是修正重试游标，与已提交
-                # 动作共享 action_id，必须始终重放（attempt 序号区分尝试）。
-                committed = set(self.coreact_loop.committed_action_ids)
-                replayable = [
-                    item for item in (self.coreact_loop.pending_batch or inflight)
-                    if item.action_id not in committed
-                ]
-                retry_item = self.coreact_loop.pending_action
-                if (
-                    retry_item is not None
-                    and retry_item not in replayable
-                    and self.coreact_loop.phase in {"act", "verify"}
-                    and (
-                        not self.coreact_loop.pending_batch
-                        # 重试游标（attempt>1）始终重放；attempt=1 且批次非空的
-                        # 场景只可能是批量首项（已在 replayable 或被 committed 过滤
-                        # ——后者属游标不一致的损坏快照，不重放已提交动作）。
-                        or retry_item.attempt > 1
-                    )
-                ):
-                    replayable.append(retry_item)
+                committed = set(self.coreact_loop.committed_action_attempts)
+                replayable = [item for item in inflight if item.attempt_key not in committed]
+                if len({item.action_id for item in replayable}) != len(replayable):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "在途动作尝试身份冲突")
                 skipped = len(inflight) - len(replayable)
                 if skipped:
                     logger.warning("coreact 恢复：跳过已提交动作 %d 个（防重放）", skipped)
@@ -202,6 +192,10 @@ class CoreActLoopMixin:
                     continue
                 batch = []
                 for item in replayable:
+                    if item.plan_generation is not None and item.plan_generation != self.context.plan_version:
+                        raise AppError(ErrorCode.CONFIGURATION_INVALID, "在途动作与计划代次不一致")
+                    restored_task = TaskNode.model_validate(item.task)
+                    validate_action_admission(self.context, restored_task)
                     restored_guidance = None
                     if getattr(item, "guidance", None):
                         try:
@@ -220,7 +214,7 @@ class CoreActLoopMixin:
                         except Exception:  # noqa: BLE001
                             pass
                     batch.append((
-                        TaskNode.model_validate(item.task),
+                        restored_task,
                         TaskRubric.model_validate(item.rubric),
                         item.attempt,
                         restored_guidance,
@@ -402,6 +396,7 @@ class CoreActLoopMixin:
                 PendingAction(
                     task=action.task.model_dump(mode="json"), rubric=action.rubric.model_dump(mode="json"),
                     attempt=action.attempt,
+                    plan_generation=self.context.plan_version,
                     # RG-03：冻结指导与动作前判定随 intent 持久化（崩溃恢复不丢）
                     guidance=(
                         action.guidance.model_dump(mode="json")
@@ -415,7 +410,7 @@ class CoreActLoopMixin:
                 for action in admitted
             ]
             self.coreact_loop.pending_action = self.coreact_loop.pending_batch[0]
-            if self.step_commit is not None and not resumed_only:
+            if self.step_commit is not None and (not resumed_only or self.context.workflow_state.get("replan_state")):
                 plan_for_intent = self.state.plan
                 if isinstance(plan_for_intent, PlanSpec):
                     for action in admitted:
@@ -427,15 +422,18 @@ class CoreActLoopMixin:
 
                 使用 action_commit 钩子（只持久化）；step 事件保持在批次边界。
                 """
+                key = attempt_key(action.action_id, action.attempt)
+                if key not in self.coreact_loop.committed_action_attempts:
+                    self.coreact_loop.committed_action_attempts.append(key)
                 if action.action_id not in self.coreact_loop.committed_action_ids:
                     self.coreact_loop.committed_action_ids.append(action.action_id)
                 self.coreact_loop.pending_batch = [
                     item for item in self.coreact_loop.pending_batch
-                    if item.action_id != action.action_id
+                    if item.attempt_key != key
                 ]
                 if (
                     self.coreact_loop.pending_action is not None
-                    and self.coreact_loop.pending_action.action_id == action.action_id
+                    and self.coreact_loop.pending_action.attempt_key == key
                 ):
                     self.coreact_loop.pending_action = None
                 # 仅用 action_commit（持久化、无 step 事件）；step 事件保持在批次
@@ -448,7 +446,19 @@ class CoreActLoopMixin:
                 """T-404/T-405：验证元数据在提交前写入记录（崩溃恢复后 committed
                 记录仍携带 rubric/verdict，最终 rubric_coverage 门不被削弱）。
                 RG-03/04：guidance 身份与动作前建议随记录持久化（前后判定分离）。"""
-                if attempt_outcome.record is not None:
+                if attempt_outcome.cancelled:
+                    return
+                record = attempt_outcome.record
+                verdict = attempt_outcome.verdict
+                self.coreact_loop.attempt_settlements[attempt_key(action.action_id, action.attempt)] = {
+                    "plan_generation": self.context.plan_version,
+                    "l1": "present" if record and record.tool_calls else "not_applicable",
+                    "l2": "present" if record and record.evidence else "not_applicable",
+                    "record_id": record.record_id if record else None,
+                    "verdict": verdict.model_dump(mode="json"),
+                }
+                if record is not None:
+                    record.metadata.environment["plan_generation"] = self.context.plan_version
                     self._attach_coreact_verdict(
                         attempt_outcome.record, action.rubric, attempt_outcome.verdict,
                         attempt=attempt_outcome.action.attempt, error=attempt_outcome.error,
@@ -575,16 +585,26 @@ class CoreActLoopMixin:
 
     def _coreact_progress_callback(self, loop):
         """把 worker 线程内的进度事件回投到事件循环（与 staged 路径同源）。"""
-        if self.events is None:
+        if self.events is None and self.lease_probe is None:
             return None
 
         def progress_callback(kind, task, record):
+            if self.step_commit is not None and kind != "task.started":
+                return  # Settlement emits completion events after its write commits.
             future = asyncio.run_coroutine_threadsafe(
-                self._publish_execution_progress(kind, task, record), loop,
+                self._coreact_dispatch_progress(kind, task, record), loop,
             )
             future.result(timeout=10)
 
         return progress_callback
+
+    async def _coreact_dispatch_progress(self, kind, task, record):
+        if kind == "task.started" and self.lease_probe is not None and not await self.lease_probe():
+            from deepresearch_agent.harness.errors import RunLeaseLost
+
+            raise RunLeaseLost("派发前租约或执行阶段已改变")
+        if self.events is not None:
+            await self._publish_execution_progress(kind, task, record)
 
     def _coreact_record_pre_history(self, action_id: str, verdict: Any, *, reason: str) -> None:
         """失败/被丢弃的动作前判定入历史（含 usage 成本；有界 16，供审计）。"""
@@ -713,6 +733,8 @@ class CoreActLoopMixin:
         accepted: BatchAction | None = None
         if revision_decision.action is not None:
             candidate = revision_decision.action
+            if not self._action_allowed(candidate):
+                return drop_all("pre_action_revision_rejected")
             candidate_query = self._coreact_query(candidate)
             if candidate_query and candidate_query != original_query:
                 # 先做**无副作用**的确定性准入（预算/白名单/查重），通过后才写入
@@ -830,12 +852,14 @@ class CoreActLoopMixin:
             )
             retry_decision = await asyncio.to_thread(self._coreact_controller.decide, retry_context)
             self.coreact_loop.decisions_used += 1
-            if retry_decision.action is None:
+            if retry_decision.action is None or not self._action_allowed(retry_decision.action):
                 return None
             retry_task = action.task.model_copy(deep=True)
             retry_task.description = retry_decision.action.description
             retry_task.parameters = dict(retry_decision.action.parameters)
             retry_task.status = "pending"
+            if not self._action_allowed(retry_task):
+                return None
             # 执行后刷新：recent 必须包含刚失败的查询，原样重复直接拒绝
             recent_after_batch = self._coreact_recent_queries()
             retry_query = self._coreact_query(retry_task)
@@ -849,6 +873,7 @@ class CoreActLoopMixin:
             self.coreact_loop.pending_action = PendingAction(
                 task=retry_task.model_dump(mode="json"), rubric=br.model_dump(mode="json"),
                 attempt=action.attempt + 1, retry_reason=failure_reason,
+                plan_generation=self.context.plan_version,
                 guidance=(
                     action.guidance.model_dump(mode="json")
                     if getattr(action, "guidance", None) is not None else None
@@ -878,6 +903,12 @@ class CoreActLoopMixin:
 
     def _execute_coreact_action_sync(self, state, task: TaskNode) -> tuple[bool, str | None, ExecutionRecord | None]:
         """真实执行器回调：WorkerCoordinator.execute_action（在 runner 的 worker 线程调用）。"""
+        recovered = getattr(self, "_recovered_attempts", {}).get(attempt_key(f"action_{task.task_id}", task.attempt))
+        if recovered is not None:
+            succeeded = not any(call.status == "failed" for call in recovered.tool_calls)
+            if state.plan is not None:
+                state.plan.update_task_status(task.task_id, "completed" if succeeded else "failed")
+            return succeeded, None if succeeded else "TOOL_FAILED", recovered.model_copy(deep=True)
         return self.orchestrator.execute_action(state, task)
 
     async def _coreact_rollback_plan_nodes(self, keep_ids: set[str]) -> None:
@@ -890,9 +921,16 @@ class CoreActLoopMixin:
             if node.task_id in keep_ids or node.status != "pending"
         ]
 
+    def _action_allowed(self, action: TaskNode) -> bool:
+        try:
+            validate_action_admission(self.context, action)
+            return True
+        except AppError:
+            return False
+
     def _admit_coreact_action(self, action: TaskNode, eligible: list[dict[str, Any]]) -> TaskNode | None:
         plan = self.state.plan
-        if not isinstance(plan, PlanSpec):
+        if not isinstance(plan, PlanSpec) or not self._action_allowed(action):
             return None
         existing = next((node for node in plan.task_graph.nodes if node.task_id == action.task_id), None)
         if existing is not None:
@@ -921,7 +959,7 @@ class CoreActLoopMixin:
         for node in plan.get_ready_tasks(completed):
             if len(admitted) >= limit:
                 break
-            if node.source_mode not in set(self._coreact_source_values()) or node.status != "pending":
+            if node.status != "pending" or not self._action_allowed(node):
                 continue
             node_query = self._coreact_query(node)
             node_key = query_dedupe_key(node.task_type, node_query)
