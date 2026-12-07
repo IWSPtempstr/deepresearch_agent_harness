@@ -10,6 +10,7 @@ from sse_starlette.sse import EventSourceResponse
 from backend.app.dependencies import get_database, get_event_stream, get_run_service
 from backend.app.schemas import ClarificationSubmit, RunControl
 from deepresearch_agent.harness.errors import AppError, ErrorCode
+from deepresearch_agent.harness.sanitization import sanitize_payload
 from deepresearch_agent.harness.clarifications import public_view, request_from_config
 from deepresearch_agent.harness.contracts import SourceMode
 from deepresearch_agent.harness.run_context import sources_from_config
@@ -94,7 +95,7 @@ def _evidence_summary(value: str | None, *, limit: int = 480) -> str:
 def run_dict(run):
     config = json.loads(run.config_snapshot_json or "{}")
     usage = json.loads(run.usage_json or "{}")
-    return {
+    return sanitize_payload({
         "run_id": run.run_id, "session_id": run.session_id, "trigger_message_id": run.trigger_message_id,
         "source_mode": run.source_mode, "workflow_mode": run.workflow_mode, "status": run.status,
         "current_stage": run.current_stage, "usage": usage,
@@ -110,7 +111,7 @@ def run_dict(run):
         ],
         # BC-01：实际澄清问题（白名单视图；旧 Run 的通用提示作为回退）
         "clarification": public_view(request_from_config(config)),
-    }
+    })
 
 
 async def require_run(database, run_id: str):

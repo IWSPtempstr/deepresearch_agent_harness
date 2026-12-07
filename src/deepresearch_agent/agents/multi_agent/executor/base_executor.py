@@ -4,6 +4,7 @@
 为不同类型的Worker（检索、研究、反思）提供统一的配置、输入规范与结果包装。
 """
 from abc import ABC, abstractmethod
+import hashlib
 from typing import Dict, Any, Optional
 import copy
 
@@ -15,6 +16,46 @@ from deepresearch_agent.agents.multi_agent.core.plan_spec import (
 )
 from deepresearch_agent.agents.multi_agent.core.state import PlanExecuteState
 from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionRecord
+from deepresearch_agent.harness.errors import AppError, ErrorCode
+
+
+def compact_task_id(run_id: str, plan_generation: int, ordinal: int) -> str:
+    """Return the canonical bounded task ID for a run/generation slot."""
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("run_id must be a non-empty string")
+    if type(plan_generation) is not int or plan_generation < 1:
+        raise ValueError("plan_generation must be a positive integer")
+    if type(ordinal) is not int or ordinal < 0:
+        raise ValueError("ordinal must be a non-negative integer")
+    digest = hashlib.sha256(f"{run_id}:{plan_generation}:{ordinal}".encode("utf-8")).hexdigest()[:8]
+    task_id = f"tg{plan_generation}_{digest}"
+    if any(len(f"call-{run_id}-{task_id}-a{attempt}") > 64 for attempt in (1, 999)):
+        raise ValueError("task ID would exceed the persisted tool-call ID bound")
+    return task_id
+
+
+def wire_plan_generation_ids(plan_specs, run_id: str, plan_generation: int) -> None:
+    """Assign deterministic generation IDs to every plan copy and rewrite edges."""
+    specs = [spec for spec in plan_specs if spec is not None]
+    if not specs:
+        return
+    first_nodes = list(specs[0].task_graph.nodes)
+    old_ids = [node.task_id for node in first_nodes]
+    if len(set(old_ids)) != len(old_ids):
+        raise AppError(ErrorCode.CONFIGURATION_INVALID, "计划包含重复任务 ID")
+    mapping = {old_id: compact_task_id(run_id, plan_generation, ordinal) for ordinal, old_id in enumerate(old_ids)}
+    for spec in specs:
+        nodes = list(spec.task_graph.nodes)
+        if len(nodes) != len(first_nodes):
+            raise AppError(ErrorCode.CONFIGURATION_INVALID, "计划副本节点数量不一致")
+        for ordinal, node in enumerate(nodes):
+            if node.task_id != old_ids[ordinal]:
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "计划副本节点顺序不一致")
+            dependencies = list(node.depends_on or [])
+            if any(dep not in mapping for dep in dependencies):
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "计划依赖引用未知任务")
+            node.task_id = mapping[node.task_id]
+            node.depends_on = [mapping[dep] for dep in dependencies]
 
 
 class ExecutorConfig(BaseModel):

@@ -11,12 +11,45 @@ from deepresearch_agent.harness.run_context import RunContext
 
 
 class RuntimeStepHooksMixin:
+    def _make_unknown_checkpoint(self, context: RunContext, *, owner: str = ""):
+        """Persist only an observed-unknown marker checkpoint after fencing."""
+
+        async def _checkpoint(current_driver: Any, prior_workflow_state: dict[str, Any]) -> None:
+            from deepresearch_agent.persistence.repositories import CheckpointRepository
+
+            staged_workflow_state = current_driver.snapshot()
+            staged_context = context.model_copy(deep=True)
+            staged_context.workflow_state = staged_workflow_state
+            async with self.runs.database.transaction() as session:
+                await self.runs.fence(session, context.run_id, owner, context.status.value)
+                checkpoint = await CheckpointRepository.save_in_transaction(
+                    session, context.run_id, "executing", staged_context.model_dump(mode="json"),
+                )
+            context.workflow_state = staged_workflow_state
+            context.checkpoint_version = checkpoint.version
+
+        return _checkpoint
+
     def _make_intent_persist(self, context: RunContext, driver: Any, *, owner: str = ""):
         """T-016 intent：动作派发前持久化 plan/task 行（running）与游标 checkpoint。"""
 
         async def _persist_intent(current_driver: Any) -> None:
             if self.trajectory is None:
                 return
+            from deepresearch_agent.persistence.repositories.trajectory import validate_persistent_id
+
+            validate_persistent_id(context.run_id, field="run_id")
+            loop = getattr(current_driver, "coreact_loop", None)
+            pending = list(getattr(loop, "pending_batch", []) or [])
+            action = getattr(loop, "pending_action", None)
+            if action is not None and action not in pending:
+                pending.append(action)
+            for item in pending:
+                task_id = item.task.get("task_id")
+                validate_persistent_id(task_id, field="task_id")
+                if type(item.attempt) is not int or item.attempt < 1:
+                    raise ValueError("attempt must be a positive integer")
+                validate_persistent_id(f"call-{context.run_id}-{task_id}-a{item.attempt}", field="tool_call_id")
             from deepresearch_agent.persistence.repositories import CheckpointRepository
 
             context.workflow_state = current_driver.snapshot()

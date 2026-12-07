@@ -14,7 +14,9 @@ from deepresearch_agent.harness.brief_gate import (
 from deepresearch_agent.harness.budgets import BudgetExceeded, BudgetManager
 from deepresearch_agent.harness.clarifications import ClarificationRejected
 from deepresearch_agent.harness.contracts import RunStatus, SourceMode
-from deepresearch_agent.harness.coreact_state import CoreActPaused
+from deepresearch_agent.harness.coreact_state import (
+    CoreActPaused, ObservedUnknownBlocked, assert_no_observed_unknown_marker,
+)
 from deepresearch_agent.harness.errors import AppError, ErrorCode, NeedsUserInput, RunCancelled, RunLeaseLost
 from deepresearch_agent.harness.recovery import classify_exception, classify_verification_failures
 from deepresearch_agent.harness.run_context import RunContext
@@ -81,6 +83,10 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
         owner_token = execution_owner.set(owner)
         try:
             context = await self._load_context(run_id)
+            # Unknown dispatches are a durable safety barrier. Inspect the raw
+            # checkpoint before driver construction, replay, persistence, or
+            # any provider/report path.
+            assert_no_observed_unknown_marker(context.workflow_state, context.run_id)
             if self.state_machine.is_terminal(context.status):
                 return context
             await self._assert_not_cancelled(context)
@@ -157,6 +163,7 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                 driver.pause_requested = self._make_pause_probe(context)
                 driver.lease_probe = self._make_lease_probe(context, owner)
                 driver._intent_persist = self._make_intent_persist(context, driver, owner=owner)
+                driver.unknown_checkpoint = self._make_unknown_checkpoint(context, owner=owner)
             # A checkpoint and its relational side effects are normally written
             # in order, but a process can stop between those commits. Replaying
             # these idempotent persistence steps reconstructs missing rows from
@@ -194,6 +201,21 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                         await self._run_with_heartbeat(context, budget, driver.plan(failures or None), owner=owner)
                         context.plan_version += 1
                         if gated:
+                            from deepresearch_agent.agents.multi_agent.executor.base_executor import wire_plan_generation_ids
+                            wire_plan_generation_ids(
+                                [
+                                    getattr(driver.planner_result, "plan_spec", None),
+                                    getattr(driver.state, "plan", None),
+                                ],
+                                context.run_id,
+                                context.plan_version,
+                            )
+                            for plan_copy in (
+                                getattr(driver.planner_result, "plan_spec", None),
+                                getattr(driver.state, "plan", None),
+                            ):
+                                if plan_copy is not None:
+                                    plan_copy.plan_id = f"plan_{context.run_id}_{context.plan_version}"
                             if getattr(driver.planner_result, "plan_spec", None) is not None:
                                 driver.planner_result.plan_spec.version = context.plan_version
                             if driver.state.plan is not None:
@@ -471,6 +493,12 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
             except RunCancelled:
                 await self.runs.cancel_owned(run_id, owner, broadcast=self.events.broadcast_committed)
                 return await self._load_context(run_id)
+            return context
+        except ObservedUnknownBlocked:
+            # A durable marker is intentionally left untouched until a trusted
+            # L1-only recovery slice is available; never redispatch here.
+            if context is None:
+                raise
             return context
         except (RunCancelled, asyncio.CancelledError):
             if context is None:

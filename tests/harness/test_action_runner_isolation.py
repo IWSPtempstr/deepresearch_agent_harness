@@ -306,8 +306,8 @@ async def test_admission_rejects_dependencies_tools_and_duplicates():
 
 # ---------- 失败记录保留 ----------
 
-async def test_failed_task_record_retained_and_active_points_to_it():
-    """任务失败：失败记录进共享账本（不删除）；active 指向该尝试。"""
+async def test_unknown_dispatch_retains_diagnostic_without_merging_or_committing():
+    """Provider 异常保留诊断记录，但不能当作已结算动作。"""
     provider = FakeProvider(SourceMode.WEB)
     coordinator = WorkerCoordinator(
         executors=[RetrievalExecutor(provider=provider)],
@@ -317,21 +317,33 @@ async def test_failed_task_record_retained_and_active_points_to_it():
         execute_action=coordinator.execute_action,
         max_parallel=1, max_concurrency=1, allowed_tools={"web_search"},
     )
-    # 让 provider 抛错 → RetrievalExecutor 记失败
+    provider_calls = []
+
     async def failing_search(query, *, top_k, search_depth, filters, call_context):
+        provider_calls.append(query)
         raise RuntimeError("provider down")
 
     provider.search = failing_search
     action = make_action("task_bad", "必失败查询")
     state = make_state([action.task])
-    outcomes = await runner.run_and_merge([action], shared_state=state, verify_fn=verify_ok)
+    async def unexpected_callback(*args):
+        pytest.fail("unknown 外发不可验证、修正或提交")
+
+    outcomes = await runner.run_and_merge(
+        [action], shared_state=state, verify_fn=unexpected_callback,
+        correction_fn=unexpected_callback, commit_fn=unexpected_callback,
+    )
 
     outcome = outcomes[0]
     assert outcome.active.success is False
     assert outcome.active.error is not None
     assert len(outcome.attempts) == 1
-    # 失败记录保留在共享账本
-    assert any(record.task_id == "task_bad" for record in state.execution_records)
+    assert provider_calls == ["必失败查询"]
+    assert outcome.active.dispatch_provenance == "unknown"
+    assert outcome.active.record.task_id == "task_bad"
+    assert outcome.verdict is None
+    assert state.execution_records == []
+    assert state.execution_context.tool_call_history == []
 
 
 # ---------- 每动作一次定向修正 ----------
@@ -375,7 +387,10 @@ async def test_correction_runs_at_most_once_per_action():
 
 
 async def test_correction_none_means_no_second_dispatch():
-    async def execute_action(state, task):
+    dispatched = []
+
+    def execute_action(state, task):
+        dispatched.append(task.task_id)
         record = _RecordingExecutor._record_for(task)
         state.execution_records.append(record)
         return True, None, record
@@ -396,6 +411,8 @@ async def test_correction_none_means_no_second_dispatch():
         [action], shared_state=state, verify_fn=verify_fail, correction_fn=correction_fn,
     )
     assert calls["n"] == 1 and len(outcomes[0].attempts) == 1
+    assert dispatched == ["task_x"]
+    assert outcomes[0].active.record.task_id == "task_x"
 
 
 # ---------- 停止派发 ----------

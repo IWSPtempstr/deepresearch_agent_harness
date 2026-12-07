@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.app.schemas import MessageCreate, RunCreate, RunEventCreate, SessionCreate
 from deepresearch_agent.harness.errors import AppError, ErrorCode
+from deepresearch_agent.harness.sanitization import sanitize_error, sanitize_payload
 from deepresearch_agent.harness.versioning import EVENT_SCHEMA_VERSION
 from deepresearch_agent.persistence.database import Database
 from deepresearch_agent.persistence.models import ContractCheckModel, MessageModel, RunEventModel, RunModel, SessionModel
@@ -257,7 +258,7 @@ class RunRepository:
         """Persist a non-completion transition; completed uses complete_verified()."""
         if status == "completed":
             raise ValueError("completed 只能由 complete_verified() 在 Contract 门禁后写入")
-        values: dict[str, Any] = {"status": status, "updated_at": utc_now_iso(), "error_code": error_code, "error_message": error_message}
+        values: dict[str, Any] = {"status": status, "updated_at": utc_now_iso(), "error_code": error_code, "error_message": sanitize_error(error_message)}
         if current_stage is not None:
             values["current_stage"] = current_stage
         if usage is not None:
@@ -790,7 +791,8 @@ class EventRepository:
 
     @staticmethod
     async def append_in_transaction(session, data: RunEventCreate) -> RunEventModel:
-        model = RunEventModel(run_id=data.run_id, event_type=data.event_type, stage=data.stage, payload_json=json_text({**data.payload, "schema_version": EVENT_SCHEMA_VERSION}), schema_version=EVENT_SCHEMA_VERSION, created_at=utc_now_iso())
+        safe_payload = sanitize_payload({**data.payload, "schema_version": EVENT_SCHEMA_VERSION})
+        model = RunEventModel(run_id=data.run_id, event_type=data.event_type, stage=data.stage, payload_json=json_text(safe_payload), schema_version=EVENT_SCHEMA_VERSION, created_at=utc_now_iso())
         session.add(model)
         await session.flush()
         return model

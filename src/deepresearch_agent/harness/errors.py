@@ -10,6 +10,7 @@
 
 from enum import Enum
 from typing import Any, Dict, Optional
+from deepresearch_agent.harness.sanitization import sanitize_payload
 
 
 class ErrorCode(str, Enum):
@@ -49,7 +50,7 @@ class AppError(RuntimeError):
         self.details = details or {}
 
     def as_dict(self) -> Dict[str, Any]:
-        return {"code": self.code.value, "message": self.message, "retryable": self.retryable, "details": self.details}
+        return sanitize_payload({"code": self.code.value, "message": self.message, "retryable": self.retryable, "details": self.details})
 
 
 class RunCancelled(RuntimeError):

@@ -18,6 +18,7 @@ from deepresearch_agent.agents.multi_agent.core.plan_spec import (
 from deepresearch_agent.agents.multi_agent.core.state import PlanExecuteState
 from deepresearch_agent.agents.multi_agent.executor.base_executor import BaseExecutor
 from deepresearch_agent.agents.multi_agent.executor.retrieval_executor import RetrievalExecutor
+from deepresearch_agent.agents.multi_agent.executor.retrieval_executor import DISPATCH_UNKNOWN
 from deepresearch_agent.retrieval.base import RetrievalProvider
 from deepresearch_agent.retrieval.router import RetrievalRouter
 _LOGGER = logging.getLogger(__name__)
@@ -135,6 +136,9 @@ class WorkerCoordinator:
                 state, task, f"任务执行异常: {exc}",
                 failure_reason="execution_exception",
             )
+            # The executor boundary was entered, but no controlled dispatch
+            # marker was returned. Exception type is not dispatch proof.
+            failure_record.metadata.environment["dispatch_provenance"] = DISPATCH_UNKNOWN
             results.append(failure_record)
             return False, "execution_exception"
 
@@ -160,7 +164,7 @@ class WorkerCoordinator:
             latency_seconds=0.0,
             tool_calls_count=0,
             evidence_count=0,
-            environment={"reason": failure_reason},
+            environment={"reason": failure_reason, "dispatch_provenance": "pre_dispatch_rejected"},
         )
         record = ExecutionRecord(
             task_id=task.task_id,

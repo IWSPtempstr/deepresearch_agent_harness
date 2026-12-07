@@ -23,7 +23,7 @@ from deepresearch_agent.harness.drivers_plan_execute import PlanExecuteReportDri
 from deepresearch_agent.harness.errors import AppError, ErrorCode, RunLeaseLost
 from deepresearch_agent.harness.research_brief import UnknownSchemaVersion
 from deepresearch_agent.persistence import Database
-from deepresearch_agent.persistence.models import CheckpointModel, PlanModel, RunModel, ToolCallModel
+from deepresearch_agent.persistence.models import CheckpointModel, PlanModel, RunModel, TaskModel, ToolCallModel
 from deepresearch_agent.persistence.repositories import (
     ArtifactRepository, CheckpointRepository, EventRepository, EvidenceRepository,
     MessageRepository, RunRepository, SessionRepository,
@@ -70,6 +70,15 @@ async def rig(tmp_path, monkeypatch):
 
     def decide(self, context):
         counts["controller"] += 1
+        # Scripted controller should echo the live candidate ID, not the planner's draft ID.
+        if self.llm is orchestrator.controller_model and self.llm.answers:
+            answer = self.llm.answers[0]
+            task = answer.get("task") if isinstance(answer, dict) else None
+            if task and task.get("task_id") == "plan_1":
+                for candidate in context.eligible_tasks:
+                    if candidate.get("parameters", {}).get("query") == task["query"]:
+                        task["task_id"] = candidate["task_id"]
+                        break
         return original_decide(self, context)
 
     monkeypatch.setattr(CoreActController, "decide", decide)
@@ -692,7 +701,10 @@ async def test_rel01_replan_commit_windows_keep_debit_and_skip_obsolete_plan(rig
     assert final.budget_usage.replans == 1
     assert rig.counts["plan"] - plans_before == int(window != "after_admission")
     resumed_actions = rig.orchestrator.executed[tool_calls_before:]
-    assert resumed_actions and all(task.task_id.startswith("new_") for task in resumed_actions)
+    plans = {plan.plan_id: plan.version for plan in await rows(rig, PlanModel)}
+    task_generations = {task.task_id: plans[task.plan_id] for task in await rows(rig, TaskModel)}
+    assert resumed_actions and all(task_generations[task.task_id] == 2 for task in resumed_actions)
+    assert all(task.parameters["query"].endswith(" 补充资料") for task in resumed_actions)
     events = await EventRepository(rig.db).list_after(rig.id)
     assert sum(event.event_type == "plan.replanning" for event in events) == 1
     assert sum(event.event_type == "plan.revised" for event in events) == 1
@@ -904,3 +916,108 @@ async def test_bg07_bg09_replanning_preserves_committed_plan_and_adds_no_dispatc
     assert [plan.version for plan in await rows(rig, PlanModel)] == [1]
     assert final.workflow_state["brief_gate"]["plan_generation"] == 1
     assert await ArtifactRepository(rig.db).get_report(rig.id) is None
+
+
+async def test_r29_rejects_overlength_task_id_before_persistence(rig):
+    from deepresearch_agent.persistence.repositories import PlanTaskToolRepository
+
+    with pytest.raises(AppError, match="长度"):
+        await PlanTaskToolRepository(rig.db).save_plan(
+            run_id=rig.id, plan_id="plan-r29", version=1, status="ready",
+            plan={}, tasks=[{"task_id": "t" * 65, "task_type": "web_search"}],
+            source_mode="web",
+        )
+
+
+async def test_r29_rejects_primary_key_ownership_collisions(rig):
+    from deepresearch_agent.persistence.models import TaskModel
+    from deepresearch_agent.persistence.repositories import PlanTaskToolRepository
+    from deepresearch_agent.persistence.repositories.utils import utc_now_iso
+
+    now = utc_now_iso()
+    async with rig.db.transaction() as session:
+        session.add(PlanModel(plan_id="shared-plan", run_id=rig.id, version=1, status="ready", plan_json="{}", created_at=now, updated_at=now))
+        session.add(TaskModel(task_id="shared-task", run_id=rig.id, plan_id="shared-plan", task_type="web_search", source_mode="web", status="pending", task_json="{}", created_at=now, updated_at=now))
+        session.add(ToolCallModel(tool_call_id="shared-call", run_id=rig.id, task_id="shared-task", tool_name="tavily", source_mode="web", status="prepared", args_json="{}", created_at=now))
+
+    with pytest.raises(AppError, match="归属"):
+        async with rig.db.transaction() as session:
+            await PlanTaskToolRepository.save_plan_in_transaction(
+                session, run_id="other-run", plan_id="shared-plan", version=1,
+                status="ready", plan={}, tasks=[], source_mode="web",
+            )
+    with pytest.raises(AppError, match="归属"):
+        async with rig.db.transaction() as session:
+            await PlanTaskToolRepository.save_plan_in_transaction(
+                session, run_id=rig.id, plan_id="new-plan", version=2,
+                status="ready", plan={}, tasks=[{"task_id": "shared-task", "task_type": "web_search"}], source_mode="web",
+            )
+    with pytest.raises(AppError, match="归属"):
+        await PlanTaskToolRepository(rig.db).prepare_tool_call(
+            tool_call_id="shared-call", run_id=rig.id, task_id="different-task",
+            tool_name="tavily", source_mode="web", args={},
+        )
+
+
+async def test_r29_rejects_overlength_tool_call_id(rig):
+    from deepresearch_agent.persistence.repositories import PlanTaskToolRepository
+
+    with pytest.raises(AppError, match="长度"):
+        await PlanTaskToolRepository(rig.db).prepare_tool_call(
+            tool_call_id="c" * 65, run_id=rig.id, task_id=None,
+            tool_name="tavily", source_mode="web", args={},
+        )
+
+
+def test_r29_generation_ids_are_stable_and_rewrite_dependencies():
+    from deepresearch_agent.agents.multi_agent.executor.base_executor import compact_task_id, wire_plan_generation_ids
+
+    first = {"task_id": "old-a", "depends_on": []}
+    second = {"task_id": "old-b", "depends_on": ["old-a"]}
+    planner = SimpleNamespace(task_graph=SimpleNamespace(nodes=[SimpleNamespace(**first), SimpleNamespace(**second)]))
+    execution = SimpleNamespace(task_graph=SimpleNamespace(nodes=[SimpleNamespace(**first), SimpleNamespace(**second)]))
+    wire_plan_generation_ids([planner, execution], "run-r29", 2)
+    expected = [compact_task_id("run-r29", 2, 0), compact_task_id("run-r29", 2, 1)]
+    assert [node.task_id for node in planner.task_graph.nodes] == expected
+    assert [node.task_id for node in execution.task_graph.nodes] == expected
+    assert planner.task_graph.nodes[1].depends_on == [expected[0]]
+    replay = SimpleNamespace(task_graph=SimpleNamespace(nodes=[SimpleNamespace(**first), SimpleNamespace(**second)]))
+    wire_plan_generation_ids([replay], "run-r29", 2)
+    assert [node.task_id for node in replay.task_graph.nodes] == expected
+    assert compact_task_id("run-r29", 3, 0) not in expected
+
+
+def test_r29_compact_task_and_tool_call_ids_fit_persisted_bound():
+    from deepresearch_agent.agents.multi_agent.executor.base_executor import compact_task_id
+
+    run_id = "run_" + "a" * 32
+    task_id = compact_task_id(run_id, 99, 0)
+    assert task_id == "tg99_" + task_id[5:]
+    assert len(task_id) <= 13
+    for attempt in (1, 999):
+        tool_call_id = f"call-{run_id}-{task_id}-a{attempt}"
+        assert len(tool_call_id) <= 64
+
+
+async def test_r29_existing_plan_version_and_task_owner_are_fail_closed(rig):
+    from deepresearch_agent.persistence.repositories import PlanTaskToolRepository
+    from deepresearch_agent.persistence.repositories.utils import utc_now_iso
+
+    now = utc_now_iso()
+    async with rig.db.transaction() as session:
+        session.add(PlanModel(plan_id="versioned", run_id=rig.id, version=2, status="ready", plan_json="{}", created_at=now, updated_at=now))
+    with pytest.raises(AppError, match="版本"):
+        await PlanTaskToolRepository(rig.db).save_plan(
+            run_id=rig.id, plan_id="versioned", version=3, status="ready", plan={}, tasks=[], source_mode="web",
+        )
+    async with rig.db.sessions() as session:
+        row = await session.get(PlanModel, "versioned")
+        assert row.version == 2
+    async with rig.db.transaction() as session:
+        session.add(PlanModel(plan_id="owner-plan", run_id=rig.id, version=1, status="ready", plan_json="{}", created_at=now, updated_at=now))
+        session.add(TaskModel(task_id="owned-by-other", run_id=rig.id, plan_id="owner-plan", task_type="web_search", source_mode="web", status="pending", task_json="{}", created_at=now, updated_at=now))
+    with pytest.raises(AppError, match="归属"):
+        await PlanTaskToolRepository(rig.db).save_plan(
+            run_id=rig.id, plan_id="new-plan", version=3, status="ready", plan={},
+            tasks=[{"task_id": "owned-by-other", "task_type": "web_search"}], source_mode="web",
+        )

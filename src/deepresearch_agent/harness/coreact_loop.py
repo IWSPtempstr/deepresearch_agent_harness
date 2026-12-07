@@ -9,6 +9,7 @@ Controller 决策、游标/pending 语义、intent 持久化与 ContextState 记
 """
 
 import asyncio
+import copy
 import json
 import logging
 from typing import Any
@@ -32,11 +33,14 @@ from deepresearch_agent.harness.policies import SourcePolicy
 from deepresearch_agent.harness.pre_action_advisor import PreActionAdvisor, task_rubric_from_action_rubric
 from deepresearch_agent.harness.rubric_builder import RubricBuilder, RubricBuilderConfig
 from deepresearch_agent.harness.coreact_state import (
-    CoreActLoopState,
     CoreActPaused,
+    CoreActLoopState,
+    ObservedUnknown,
+    ObservedUnknownBlocked,
     PendingAction,
     attempt_key,
 )
+from deepresearch_agent.harness.action_models import canonical_sha256
 from deepresearch_agent.harness.coreact_verifier import CoreActVerifier, StepVerdict
 from deepresearch_agent.config.settings import (
     COREACT_MAX_PARALLEL,
@@ -178,6 +182,21 @@ class CoreActLoopMixin:
             inflight = self.coreact_loop.inflight_items() if self.coreact_loop.phase in {"act", "verify"} else []
             if inflight:
                 committed = set(self.coreact_loop.committed_action_attempts)
+                for item in inflight:
+                    if item.attempt_key in committed:
+                        settlement = self.coreact_loop.attempt_settlements.get(item.attempt_key, {})
+                        if (settlement.get("run_id") != self.context.run_id
+                                or settlement.get("plan_generation") != self.context.plan_version
+                                or settlement.get("action_id") != item.action_id
+                                or settlement.get("attempt") != item.attempt
+                                or settlement.get("query_fingerprint") != canonical_sha256(item.task.get("parameters", {}))
+                                or settlement.get("cursor_shrunk") is not True
+                                or settlement.get("l1") not in {"present", "not_applicable"}
+                                or settlement.get("l2") not in {"present", "not_applicable"}
+                                or settlement.get("verdict", {}).get("task_id") != item.task.get("task_id")
+                                or settlement.get("verdict", {}).get("attempt") != item.attempt
+                                or not isinstance(settlement.get("verdict", {}).get("passed"), bool)):
+                            raise AppError(ErrorCode.CONFIGURATION_INVALID, "已提交动作缺少完整且同代的结算证据")
                 replayable = [item for item in inflight if item.attempt_key not in committed]
                 if len({item.action_id for item in replayable}) != len(replayable):
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "在途动作尝试身份冲突")
@@ -451,7 +470,12 @@ class CoreActLoopMixin:
                 record = attempt_outcome.record
                 verdict = attempt_outcome.verdict
                 self.coreact_loop.attempt_settlements[attempt_key(action.action_id, action.attempt)] = {
+                    "run_id": self.context.run_id,
+                    "action_id": action.action_id,
+                    "attempt": action.attempt,
                     "plan_generation": self.context.plan_version,
+                    "query_fingerprint": canonical_sha256(action.task.parameters),
+                    "cursor_shrunk": True,
                     "l1": "present" if record and record.tool_calls else "not_applicable",
                     "l2": "present" if record and record.evidence else "not_applicable",
                     "record_id": record.record_id if record else None,
@@ -500,6 +524,48 @@ class CoreActLoopMixin:
                 executed_queries=recent_queries,
                 progress_callback=self._coreact_progress_callback(loop),
             )
+
+            unknown_markers = []
+            for outcome in outcomes:
+                for attempt_outcome in outcome.attempts:
+                    if attempt_outcome.dispatch_provenance != "unknown":
+                        continue
+                    unknown_action = attempt_outcome.action
+                    marker = ObservedUnknown(
+                        run_id=self.context.run_id,
+                        plan_generation=self.context.plan_version,
+                        task_id=unknown_action.task.task_id,
+                        action_id=unknown_action.action_id,
+                        attempt=unknown_action.attempt,
+                        query_fingerprint=canonical_sha256(unknown_action.task.parameters),
+                    reason="DISPATCH_OUTCOME_UNKNOWN",
+                    )
+                    unknown_markers.append(marker)
+                    pending = PendingAction(
+                        task=unknown_action.task.model_dump(mode="json"),
+                        rubric=unknown_action.rubric.model_dump(mode="json"),
+                        attempt=unknown_action.attempt,
+                        plan_generation=self.context.plan_version,
+                        guidance=(unknown_action.guidance.model_dump(mode="json")
+                                  if unknown_action.guidance is not None else None),
+                    )
+                    if not any(item.attempt_key == pending.attempt_key for item in self.coreact_loop.pending_batch):
+                        self.coreact_loop.pending_batch.append(pending)
+                    if self.coreact_loop.pending_action is None:
+                        self.coreact_loop.pending_action = pending
+            if unknown_markers:
+                prior_loop = CoreActLoopState.model_validate(self.coreact_loop.model_dump(mode="python"))
+                prior_workflow_state = copy.deepcopy(self.context.workflow_state)
+                self.coreact_loop.observed_unknowns.extend(unknown_markers)
+                self.coreact_loop.stop_reason = "observed_unknown_requires_trusted_recovery"
+                if getattr(self, "unknown_checkpoint", None) is not None:
+                    try:
+                        await self.unknown_checkpoint(self, prior_workflow_state)
+                    except BaseException:
+                        self.coreact_loop = prior_loop
+                        self.context.workflow_state = prior_workflow_state
+                        raise
+                raise ObservedUnknownBlocked("observed_unknown dispatch requires trusted recovery")
 
             self.coreact_loop.step_index += len(outcomes)
             for outcome in outcomes:

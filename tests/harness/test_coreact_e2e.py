@@ -22,6 +22,7 @@ from deepresearch_agent.agents.multi_agent.core.retrieval_result import (
     RetrievalMetadata,
     RetrievalResult,
 )
+from deepresearch_agent.agents.multi_agent.executor.base_executor import compact_task_id
 from deepresearch_agent.agents.multi_agent.planner.result import PlannerResult
 from deepresearch_agent.agents.multi_agent.planner.clarifier import ClarificationResult
 from deepresearch_agent.agents.multi_agent.reporter.consistency_checker import ConsistencyCheckResult
@@ -235,9 +236,10 @@ async def database(tmp_path):
 class TestCoreActE2E:
     async def test_happy_path_reaches_completed_with_step_commits(self, database, tmp_path):
         run_id = await create_coreact_run(database)
+        first_id, second_id = (compact_task_id(run_id, 1, i) for i in range(2))
         llm = ScriptedLLM([
-            action_by_id("plan_1", "检索增强 基础概念"),
-            action_by_id("plan_2", "检索增强 局限与评测"),
+            action_by_id(first_id, "检索增强 基础概念"),
+            action_by_id(second_id, "检索增强 局限与评测"),
             ready(),
         ])
         orchestrator = FakeOrchestrator(llm)
@@ -274,10 +276,11 @@ class TestCoreActE2E:
 
     async def test_pause_mid_loop_resumes_from_next_action(self, database, tmp_path):
         run_id = await create_coreact_run(database)
+        first_id, second_id = (compact_task_id(run_id, 1, i) for i in range(2))
 
         llm_a = ScriptedLLM([
-            action_by_id("plan_1", "检索增强 基础概念"),
-            action_by_id("plan_2", "检索增强 局限与评测"),
+            action_by_id(first_id, "检索增强 基础概念"),
+            action_by_id(second_id, "检索增强 局限与评测"),
         ])
         orchestrator_a = FakeOrchestrator(llm_a)
         runtime_box = {}
@@ -308,13 +311,13 @@ class TestCoreActE2E:
         runtime_box["runtime"] = runtime_a
         paused_context = await runtime_a.execute_run(run_id)
         assert paused_context.status.value == "paused"
-        assert [task.task_id for task in orchestrator_a.executed] == ["plan_1"]
+        assert [task.task_id for task in orchestrator_a.executed] == [first_id]
         stored_evidence_before_resume = await EvidenceRepository(database).list_for_run(run_id)
         assert len(stored_evidence_before_resume) == 1
         ev1_id = stored_evidence_before_resume[0].evidence_id
 
         # 恢复段：scripted LLM 只决定 plan_2 + ready，绝不重选 plan_1
-        llm_b = ScriptedLLM([action_by_id("plan_2", "检索增强 局限与评测"), ready()])
+        llm_b = ScriptedLLM([action_by_id(second_id, "检索增强 局限与评测"), ready()])
         orchestrator_b = FakeOrchestrator(llm_b)
         orchestrator_b.extra_ev_ids = [ev1_id]
         runtime_b = make_runtime(database, tmp_path, lambda context, events: make_driver(context, orchestrator_b))
@@ -323,11 +326,11 @@ class TestCoreActE2E:
         final_context = await runtime_b.execute_run(run_id)
         assert final_context.status.value == "completed", (final_context.workflow_state, (await RunRepository(database).get(run_id)).error_message)
         # 不重做动作 1：本段只执行 plan_2
-        assert [task.task_id for task in orchestrator_b.executed] == ["plan_2"]
+        assert [task.task_id for task in orchestrator_b.executed] == [second_id]
         # 动作 1/2 的 tool_call 行都存在，动作 1 不重复
         tool_repo = PlanTaskToolRepository(database)
-        assert await tool_repo.get_tool_call(f"call-{run_id}-plan_1-a1") is not None
-        assert await tool_repo.get_tool_call(f"call-{run_id}-plan_2-a1") is not None
+        assert await tool_repo.get_tool_call(f"call-{run_id}-{first_id}-a1") is not None
+        assert await tool_repo.get_tool_call(f"call-{run_id}-{second_id}-a1") is not None
         stored_evidence = await EvidenceRepository(database).list_for_run(run_id)
         assert len(stored_evidence) == 2
         events = await EventRepository(database).list_after(run_id)

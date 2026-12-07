@@ -238,9 +238,25 @@ def guard_replanning(context: RunContext, driver: Any) -> None:
     for item in raw_items:
         pending.append(item)
     committed = set(loop.committed_action_attempts if loop else ())
+    settlements = loop.attempt_settlements if loop else {}
+    from deepresearch_agent.harness.action_models import canonical_sha256
     for item in pending:
         task = item.get("task") if isinstance(item, dict) else None
         attempt = item.get("attempt", 1) if isinstance(item, dict) else None
-        if (not isinstance(task, dict) or not task.get("task_id") or type(attempt) is not int
-            or attempt_key(f"action_{task['task_id']}", attempt) not in committed):
+        key = attempt_key(f"action_{task['task_id']}", attempt) if isinstance(task, dict) and task.get("task_id") else ""
+        settlement = settlements.get(key) if isinstance(settlements, dict) else None
+        expected_query = canonical_sha256(task.get("parameters", {})) if isinstance(task, dict) else ""
+        verdict = settlement.get("verdict") if isinstance(settlement, dict) else None
+        valid = (isinstance(task, dict) and task.get("task_id") and type(attempt) is int and key in committed
+                 and isinstance(settlement, dict) and settlement.get("run_id") == context.run_id
+                 and settlement.get("plan_generation") == context.plan_version
+                 and settlement.get("action_id") == f"action_{task['task_id']}"
+                 and settlement.get("attempt") == attempt
+                 and settlement.get("query_fingerprint") == expected_query
+                 and settlement.get("cursor_shrunk") is True
+                 and settlement.get("l1") in {"present", "not_applicable"}
+                 and settlement.get("l2") in {"present", "not_applicable"}
+                 and isinstance(verdict, dict) and verdict.get("task_id") == task["task_id"]
+                 and verdict.get("attempt") == attempt and isinstance(verdict.get("passed"), bool))
+        if not valid:
             raise _invalid("Brief Gate：可能已派发的动作尚未结算，不能重新规划")

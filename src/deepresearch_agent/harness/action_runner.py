@@ -29,6 +29,7 @@ from deepresearch_agent.agents.multi_agent.core.state import PlanExecuteState
 from deepresearch_agent.harness.budgets import BudgetExceeded
 from deepresearch_agent.harness.dedupe import is_duplicate_query, query_dedupe_key
 from deepresearch_agent.harness.errors import RunLeaseLost
+from deepresearch_agent.harness.sanitization import sanitize_error
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ class AttemptOutcome:
     isolated_state: PlanExecuteState | None = None
     cancelled: bool = False
     verdict: Any = None
+    dispatch_provenance: str = "unknown"
 
 
 @dataclass
@@ -293,6 +295,7 @@ class ActionRunner:
             return AttemptOutcome(
                 action=action, success=False,
                 error="cancelled_before_dispatch", record=None, cancelled=True,
+                dispatch_provenance="cancelled",
             )
         isolated_state = shared_state.model_copy(deep=True)
         # T-404 稳定 tool ID：worker 载荷携带本次尝试序号（不改动共享 plan 节点）
@@ -327,8 +330,8 @@ class ActionRunner:
                 # 不得降级为该动作的失败记录（否则接管者语义被吞）。
                 raise
             except Exception as exc:  # noqa: BLE001 —— 执行器异常转为失败记录语义
-                logger.exception("动作执行异常 action_id=%s error=%s", action.action_id, exc)
-                return False, str(exc), None
+                logger.exception("动作执行异常 action_id=%s error=%s", action.action_id, sanitize_error(exc))
+                return False, sanitize_error(exc), None
             if progress_callback is not None and record is not None:
                 # 与旧行为一致：仅在拿到记录时发布 completed（record=None 时
                 # driver 的发布器会把它当 task.started 重复发布）
@@ -336,9 +339,19 @@ class ActionRunner:
             return success, error, record
 
         success, error, record = await loop.run_in_executor(None, _run)
+        provenance = "unknown"
+        if record is not None:
+            environment = record.metadata.environment if record.metadata is not None else {}
+            marker = environment.get("dispatch_provenance")
+            if marker is not None:
+                provenance = str(marker)
+            elif bool(success) and error is None:
+                # Legacy callers which return a successful, error-free result
+                # have an explicit terminal result even before marker support.
+                provenance = "execution_result"
         return AttemptOutcome(
             action=action, success=bool(success), error=error, record=record,
-            isolated_state=isolated_state,
+            isolated_state=isolated_state, dispatch_provenance=provenance,
         )
 
     async def _execute_overlapping(
@@ -403,9 +416,25 @@ class ActionRunner:
         # 稳定合并：按调用方给定的 sequence（即 actions 顺序），与完成顺序无关
         outcomes: list[ActionOutcome] = []
         executed_query_set = {str(query).strip() for query in executed_queries if str(query).strip()}
+        # An unknown in the initial gather is a batch-level durability barrier:
+        # no sibling may be merged, verified, recorded, committed, or corrected.
+        # Return every marker in stable order for the next durability slice.
+        if any(item.dispatch_provenance == "unknown" for item in executed):
+            return [
+                ActionOutcome(
+                    action=action,
+                    attempts=[by_id[action.action_id]],
+                    verdict=None,
+                    active=by_id[action.action_id],
+                )
+                for action in actions
+            ]
         for action in actions:
             first = by_id[action.action_id]
             if first.cancelled:
+                outcomes.append(ActionOutcome(action=action, attempts=[first], verdict=None, active=first))
+                continue
+            if first.dispatch_provenance != "execution_result":
                 outcomes.append(ActionOutcome(action=action, attempts=[first], verdict=None, active=first))
                 continue
             if first.record is not None and first.isolated_state is not None:
@@ -427,6 +456,8 @@ class ActionRunner:
         # 单次定向修正：仅对验证未通过的动作；修正结果同样走隔离执行 + 稳定合并
         if correction_fn is not None:
             for outcome in outcomes:
+                if outcome.active is not None and outcome.active.dispatch_provenance != "execution_result":
+                    continue
                 if outcome.verdict is not None and getattr(outcome.verdict, "passed", True):
                     continue
                 if outcome.active is not None and outcome.active.cancelled:
@@ -438,6 +469,16 @@ class ActionRunner:
                     retry_action, shared_state=shared_state,
                     progress_callback=progress_callback, stop_check=stop_check,
                 )
+                if retry_outcome.dispatch_provenance != "execution_result":
+                    outcome.attempts.append(retry_outcome)
+                    outcome.active = retry_outcome
+                    outcome.verdict = None
+                    # Unknown/cancelled/no-dispatch retries are markers only;
+                    # do not record or commit them and stop later corrections
+                    # in this batch after earlier initial commits stand.
+                    if retry_outcome.dispatch_provenance == "unknown":
+                        break
+                    continue
                 if not retry_outcome.cancelled and retry_outcome.record is not None and retry_outcome.isolated_state is not None:
                     merge_isolated_state(
                         shared_state=shared_state, isolated_state=retry_outcome.isolated_state,

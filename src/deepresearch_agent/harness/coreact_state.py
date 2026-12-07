@@ -19,7 +19,8 @@ import logging
 from typing import Any, Dict, List, Literal, Optional
 
 from deepresearch_agent.harness.action_models import RubricInjectionRecord
-from pydantic import BaseModel, Field, field_validator
+from deepresearch_agent.harness.errors import AppError, ErrorCode
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,10 @@ COREACT_STATE_KEY = "coreact"
 
 class CoreActPaused(RuntimeError):
     """Raised when a pause is requested at an action boundary."""
+
+
+class ObservedUnknownBlocked(RuntimeError):
+    """Raised after durable unknown markers block unsafe continuation."""
 
 
 class PendingAction(BaseModel):
@@ -60,6 +65,19 @@ class PendingAction(BaseModel):
     @property
     def rubric_id(self) -> str:
         return str(self.rubric.get("rubric_id") or "")
+
+
+class ObservedUnknown(BaseModel):
+    """Durable proof that dispatch outcome is unknown and must not be replayed."""
+
+    model_config = ConfigDict(extra="forbid")
+    run_id: str
+    plan_generation: int
+    task_id: str
+    action_id: str
+    attempt: int = Field(ge=1)
+    query_fingerprint: str = Field(min_length=64, max_length=64)
+    reason: str = Field(min_length=1, max_length=256)
 
 
 class ContextState(BaseModel):
@@ -94,6 +112,7 @@ class CoreActLoopState(BaseModel):
     committed_action_ids: List[str] = Field(default_factory=list)
     committed_action_attempts: List[str] = Field(default_factory=list)
     attempt_settlements: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    observed_unknowns: List[ObservedUnknown] = Field(default_factory=list)
     stop_reason: Optional[str] = None
     done: bool = False
     # 连续无进展计数（验证失败且无新增证据）：达到上限即 ready_to_report
@@ -189,7 +208,10 @@ class CoreActLoopState(BaseModel):
 
 
 def attempt_key(action_id: str, attempt: int) -> str:
-    return f"{action_id}#a{attempt}"
+    key = f"{action_id}#a{attempt}"
+    if len(key) > 64:
+        raise ValueError("attempt identity exceeds persistent length limit")
+    return key
 
 
 def loop_state_from_workflow_state(
@@ -268,6 +290,24 @@ def loop_state_from_workflow_state(
         # 以 pending_batch 为准，此兜底不影响其语义。
         state.pending_action = valid[0]
     return state
+
+
+def assert_no_observed_unknown_marker(workflow_state: Optional[Dict[str, Any]], run_id: str) -> None:
+    """Fail closed before any continuation can replay an unknown dispatch."""
+    if not isinstance(workflow_state, dict):
+        return
+    raw = workflow_state.get(COREACT_STATE_KEY)
+    if not isinstance(raw, dict) or "observed_unknowns" not in raw:
+        return
+    markers = raw.get("observed_unknowns")
+    try:
+        parsed = [ObservedUnknown.model_validate(item) for item in markers]
+    except Exception as exc:
+        raise AppError(ErrorCode.CONFIGURATION_INVALID, "observed_unknown durable proof is malformed") from exc
+    if parsed:
+        if any(marker.run_id != run_id for marker in parsed):
+            raise AppError(ErrorCode.CONFIGURATION_INVALID, "observed_unknown durable proof has wrong run identity")
+        raise ObservedUnknownBlocked("observed_unknown dispatch requires trusted recovery")
 
 
 def _pending_action_valid(pending: PendingAction) -> bool:

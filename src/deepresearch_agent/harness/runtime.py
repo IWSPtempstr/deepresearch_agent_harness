@@ -14,6 +14,7 @@ from deepresearch_agent.harness.contracts import ContractEvaluator, RunStatus, S
 from deepresearch_agent.harness.evidence import EvidenceLedger
 from deepresearch_agent.harness.event_bus import EventBus
 from deepresearch_agent.harness.errors import AppError, ErrorCode, RunCancelled
+from deepresearch_agent.harness.sanitization import sanitize_error, sanitize_payload
 from deepresearch_agent.harness.run_context import RunContext, sources_from_config
 from deepresearch_agent.harness.state_machine import StateMachine
 from deepresearch_agent.persistence.artifact_store import ArtifactStore
@@ -267,7 +268,8 @@ class HarnessRuntime(RuntimeExecutionMixin, RuntimePersistMixin):
             if target is RunStatus.PAUSED and context.resume_from_status is not None
             else target.value
         )
-        event_payload = {"status": target.value, "error_code": error_code, **(payload or {})}
+        error_message = sanitize_error(error_message)
+        event_payload = sanitize_payload({"status": target.value, "error_code": error_code, **(payload or {})})
         if target is RunStatus.PAUSED:
             event_payload["resume_from_status"] = current_stage
         usage = {"limits": context.budget_limits.model_dump(), "usage": context.budget_usage.model_dump()}

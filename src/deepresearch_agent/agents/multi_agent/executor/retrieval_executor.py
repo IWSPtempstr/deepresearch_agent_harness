@@ -32,6 +32,11 @@ from deepresearch_agent.retrieval.router import RetrievalRouter, create_default_
 
 _LOGGER = logging.getLogger(__name__)
 
+DISPATCH_CANCELLED = "cancelled"
+DISPATCH_PRE_REJECTED = "pre_dispatch_rejected"
+DISPATCH_EXECUTED = "execution_result"
+DISPATCH_UNKNOWN = "unknown"
+
 
 class RetrievalExecutor(BaseExecutor):
     """
@@ -114,9 +119,12 @@ class RetrievalExecutor(BaseExecutor):
         success = True
         error_message: Optional[str] = None
         structured_output: Dict[str, Any] = {}
+        dispatch_provenance = DISPATCH_PRE_REJECTED
+        dispatch_started = False
 
         try:
             if tool_name in {"local_search", "global_search", "hybrid_search", "naive_search", "web_search", "scholar_search"}:
+                dispatch_started = True
                 structured_output = self._invoke_provider(
                     provider, tool_name, payload, state, task, tool_call_id
                 )
@@ -126,10 +134,16 @@ class RetrievalExecutor(BaseExecutor):
                     SourcePolicy.TOOL_SOURCE.get(tool_name, SourceMode(state.source_mode)), tool_name,
                 )
                 tool_instance = self._get_tool_instance(tool_name)
+                dispatch_started = True
                 structured_output = self._invoke_tool(tool_instance, tool_name, payload)
+            dispatch_provenance = DISPATCH_EXECUTED
         except Exception as exc:  # noqa: BLE001
             success = False
             error_message = str(exc)
+            # Validation/source-policy failures happen before the provider/tool
+            # boundary. Once invocation starts, transport/timeout failures are
+            # deliberately unknown even when a failure record is available.
+            dispatch_provenance = DISPATCH_UNKNOWN if dispatch_started else DISPATCH_PRE_REJECTED
             _LOGGER.exception("检索任务执行失败 task=%s error=%s", task.task_id, exc)
 
         latency = time.perf_counter() - start_time
@@ -155,6 +169,7 @@ class RetrievalExecutor(BaseExecutor):
             "cache_key": cache_key,
             "source_mode": state.source_mode,
             "provider": provider_label,
+            "dispatch_provenance": dispatch_provenance,
         }
         # RG-03：worker 真实消费注入的 rubric 指导（读取内部上下文通道，
         # 计算判词匹配证据；Provider 公共参数不变——payload 未被 rubric 触碰）。
