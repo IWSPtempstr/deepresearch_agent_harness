@@ -290,7 +290,7 @@ async def test_unknown_checkpoint_fault_rolls_back_marker_without_settlement_sid
 async def _prepare_l1_preflight(rig, *, pending_attempt=1, pending_generation=1,
                                 row_args=None, row_tool="web_search", row_source="web",
                                 row_status="completed", row_attempt=None, row_call_id=None, task_query="query",
-                                insert_l1=True):
+                                verifier_policy="default", insert_l1=True):
     from types import SimpleNamespace
     from deepresearch_agent.harness.runtime_persistence import RuntimePersistMixin
 
@@ -320,6 +320,10 @@ async def _prepare_l1_preflight(rig, *, pending_attempt=1, pending_generation=1,
         task=task.model_dump(mode="json"),
         rubric=build_task_rubric(task.task_id, description=task.description, source_mode="web", min_evidence=0).model_dump(mode="json"),
         attempt=pending_attempt, plan_generation=pending_generation,
+        verifier_policy=({
+            "mode": "deterministic", "verifier_version": "coreact_verifier_v1",
+            "semantic_allowed": False, "semantic_required": False, "rubric_semantic_check": False,
+        } if verifier_policy == "default" else verifier_policy),
     )
     driver = SimpleNamespace(coreact_loop=CoreActLoopState(pending_batch=[pending]), state=None)
     await RuntimePersistMixin._recover_partial_attempts(runtime, context, driver)
@@ -358,6 +362,21 @@ async def test_l1_preflight_rejects_mismatched_identity_or_request(rig, tamper):
         kwargs["row_source"] = "scholar"
     with pytest.raises(AppError):
         await _prepare_l1_preflight(rig, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [
+    None,
+    {"mode": "semantic_optional", "verifier_version": "coreact_verifier_v1"},
+    {"mode": "semantic_required", "verifier_version": "coreact_verifier_v1"},
+    {"mode": "deterministic", "verifier_version": "unknown"},
+    {"mode": "deterministic", "verifier_version": "coreact_verifier_v1", "semantic_allowed": True},
+])
+async def test_l1_preflight_rejects_missing_or_non_deterministic_verifier_policy(rig, policy):
+    from deepresearch_agent.harness.errors import AppError
+
+    with pytest.raises(AppError):
+        await _prepare_l1_preflight(rig, verifier_policy=policy)
 
 
 @pytest.mark.asyncio

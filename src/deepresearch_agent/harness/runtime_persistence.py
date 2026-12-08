@@ -286,6 +286,15 @@ class RuntimePersistMixin:
                     continue
                 if row.status not in {"completed", "failed"}:
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用状态无效")
+                from deepresearch_agent.harness.coreact_verifier import VERIFIER_VERSION
+                policy = item.verifier_policy
+                if (not isinstance(policy, dict)
+                        or policy.get("mode") != "deterministic"
+                        or policy.get("verifier_version") != VERIFIER_VERSION
+                        or policy.get("semantic_allowed") is not False
+                        or policy.get("semantic_required") is not False
+                        or policy.get("rubric_semantic_check") is not False):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "L1 恢复缺少可证明等价的原 verifier 策略")
                 try:
                     result = json.loads(row.result_json) if row.result_json else None
                 except (TypeError, ValueError) as exc:
