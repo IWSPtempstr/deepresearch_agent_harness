@@ -863,6 +863,7 @@ async def test_rel02_no_record_and_zero_evidence_settle_without_fabricating_rows
 
 async def test_rel02_l1_only_recovers_without_second_provider_call(rig, monkeypatch):
     from deepresearch_agent.persistence.repositories import PlanTaskToolRepository
+    from deepresearch_agent.harness.coreact_verifier import CoreActVerifier
 
     monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_MAX_PARALLEL", 1)
     runtime = rig.runtime()
@@ -883,9 +884,46 @@ async def test_rel02_l1_only_recovers_without_second_provider_call(rig, monkeypa
     before = await runtime.checkpoints.restore(rig.id)
     assert before.workflow_state["coreact"]["pending_action"]
     assert not before.workflow_state["coreact"]["committed_action_attempts"]
+    recovered_task_id = before.workflow_state["coreact"]["pending_action"]["task"]["task_id"]
     await update_run(rig, status="interrupted", current_stage="interrupted")
-    final = await rig.runtime().execute_run(rig.id)
+    monkeypatch.setattr("deepresearch_agent.harness.coreact_loop.COREACT_SEMANTIC_ENABLED", True)
+    verifier_calls = []
+    recovery_order = []
+    original_verify = CoreActVerifier.verify
+
+    def observe_recovery_policy(self, **kwargs):
+        if kwargs["task"].task_id == recovered_task_id:
+            verifier_calls.append((kwargs["semantic_allowed"], kwargs["semantic_fn"]))
+        return original_verify(self, **kwargs)
+
+    monkeypatch.setattr(CoreActVerifier, "verify", observe_recovery_policy)
+    resumed_runtime = rig.runtime()
+    original_recover = resumed_runtime._recover_partial_attempts
+    original_persist_plan = resumed_runtime._persist_plan
+    original_persist_execution = resumed_runtime._persist_execution
+
+    async def observe_recovery(*args, **kwargs):
+        recovery_order.append("l1_preflight")
+        return await original_recover(*args, **kwargs)
+
+    async def observe_plan_persist(context, driver, *, session=None):
+        if session is None:
+            recovery_order.append("snapshot_plan_write")
+        return await original_persist_plan(context, driver, session=session)
+
+    async def observe_execution_persist(*args, **kwargs):
+        recovery_order.append("snapshot_execution_write")
+        return await original_persist_execution(*args, **kwargs)
+
+    resumed_runtime._recover_partial_attempts = observe_recovery
+    resumed_runtime._persist_plan = observe_plan_persist
+    resumed_runtime._persist_execution = observe_execution_persist
+    final = await resumed_runtime.execute_run(rig.id)
     assert final.status is RunStatus.COMPLETED
+    assert recovery_order and recovery_order[0] == "l1_preflight"
+    assert "snapshot_plan_write" not in recovery_order
+    assert recovery_order.index("l1_preflight") < recovery_order.index("snapshot_execution_write")
+    assert verifier_calls and verifier_calls[0] == (False, None)
     assert rig.counts["tool"] == 1
     assert len(await rows(rig, ToolCallModel)) == final.budget_usage.tool_calls == 1
     assert len(await EvidenceRepository(rig.db).list_for_run(rig.id)) == 1

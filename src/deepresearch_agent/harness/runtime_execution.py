@@ -168,18 +168,21 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
             # in order, but a process can stop between those commits. Replaying
             # these idempotent persistence steps reconstructs missing rows from
             # the driver snapshot without repeating an external tool/LLM call.
+            coreact_recovery = (
+                recovery_target is RunStatus.EXECUTING
+                and self._coreact_continuation_pending(context)
+            )
             if recovery_target in {RunStatus.EXECUTING, RunStatus.RETRYING, RunStatus.REPORTING, RunStatus.VERIFYING}:
                 guard_execution(context, driver)
-                await self._persist_plan(context, driver)
+                if not coreact_recovery:
+                    await self._persist_plan(context, driver)
             if recovery_target in {RunStatus.REPORTING, RunStatus.VERIFYING}:
                 await self._persist_execution(context, driver, budget)
                 context.budget_usage = budget.usage
-            elif recovery_target is RunStatus.EXECUTING and self._coreact_continuation_pending(context):
-                # A step-driven loop resumes mid-flight: replay the committed
-                # actions' rows so a crash between the checkpoint and the
-                # relational writes does not lose them.
-                await self._persist_execution(context, driver, budget)
-                context.budget_usage = budget.usage
+            elif coreact_recovery:
+                # CoreAct commits L1/L2/cursor/checkpoint atomically. Validate any
+                # terminal L1 against its exact pending intent before using it;
+                # never re-persist records copied from an untrusted checkpoint.
                 await self._recover_partial_attempts(context, driver)
             if recovery_target is RunStatus.VERIFYING:
                 await self._save_report_artifact(context)

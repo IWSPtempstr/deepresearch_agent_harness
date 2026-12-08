@@ -229,6 +229,7 @@ class RuntimePersistMixin:
         if loop is None or self.trajectory is None:
             return
         recovered = {}
+        recovered_verifier_policies = {}
         inflight = [item for item in loop.inflight_items() if item.attempt_key not in loop.committed_action_attempts]
         task_ids = {item.task.get("task_id") for item in inflight if isinstance(item.task, dict) and item.task.get("task_id")}
         call_ids = {
@@ -295,6 +296,7 @@ class RuntimePersistMixin:
                         or policy.get("semantic_required") is not False
                         or policy.get("rubric_semantic_check") is not False):
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "L1 恢复缺少可证明等价的原 verifier 策略")
+                recovered_verifier_policies[item.attempt_key] = dict(policy)
                 try:
                     result = json.loads(row.result_json) if row.result_json else None
                 except (TypeError, ValueError) as exc:
@@ -318,6 +320,7 @@ class RuntimePersistMixin:
                                          status="failed" if row.status == "failed" else "success")],
                 )
         driver._recovered_attempts = recovered
+        driver._recovered_verifier_policies = recovered_verifier_policies
 
     async def _persist_execution(self, context: RunContext, driver: Any, budget: BudgetManager) -> None:
         owner = execution_owner.get()

@@ -121,14 +121,24 @@ class CoreActLoopMixin:
             return remaining > REPORT_RESERVED_TOKENS + VERIFICATION_RESERVED_TOKENS + 1000
 
         def verify_action(action: BatchAction, records: list[ExecutionRecord], executed_queries: set[str]) -> StepVerdict:
+            policy = getattr(self, "_recovered_verifier_policies", {}).get(
+                attempt_key(action.action_id, action.attempt),
+            )
+            action_semantic_allowed = semantic_allowed
+            action_semantic_fn = semantic_fn
+            if policy is not None:
+                if policy.get("mode") != "deterministic" or policy.get("verifier_version") != verifier.version:
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "恢复动作 verifier 策略无法等价重放")
+                action_semantic_allowed = False
+                action_semantic_fn = None
             verdict = verifier.verify(
                 rubric=action.rubric, task=action.task,
                 records=records,
                 ledger_ids=self._coreact_ledger_ids(),
                 executed_queries=executed_queries,
                 allowed_tools=source_tools,
-                semantic_allowed=semantic_allowed,
-                semantic_fn=semantic_fn,
+                semantic_allowed=action_semantic_allowed,
+                semantic_fn=action_semantic_fn,
                 semantic_budget_gate=semantic_budget_gate,
             )
             verdict.attempt = action.attempt
