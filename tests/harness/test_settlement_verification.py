@@ -27,13 +27,15 @@ from deepresearch_agent.agents.multi_agent.core.state import PlanExecuteState
 from deepresearch_agent.harness.coreact_state import (
     CoreActLoopState,
     ObservedUnknownBlocked,
+    PendingAction,
     assert_no_observed_unknown_marker,
     loop_state_from_workflow_state,
 )
 from deepresearch_agent.harness.action_models import canonical_sha256
 from deepresearch_agent.harness.errors import AppError, ErrorCode
-from deepresearch_agent.persistence.models import CheckpointModel, EvidenceModel, RunEventModel, ToolCallModel
+from deepresearch_agent.persistence.models import CheckpointModel, EvidenceModel, PlanModel, RunEventModel, TaskModel, ToolCallModel
 from deepresearch_agent.persistence.repositories.trajectory import CheckpointRepository
+from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
 from test_brief_gate import rig
 
 
@@ -260,3 +262,83 @@ async def test_unknown_checkpoint_fault_rolls_back_marker_without_settlement_sid
             )).all())) == count
     latest = await runtime.checkpoints.repository.latest(rig.id)
     assert latest is None or "DISPATCH_OUTCOME_UNKNOWN" not in latest.state_json
+
+
+async def _prepare_l1_preflight(rig, *, pending_attempt=1, pending_generation=1,
+                                row_args=None, row_tool="web_search", row_source="web",
+                                row_status="completed", row_attempt=None, row_call_id=None, task_query="query",
+                                insert_l1=True):
+    from types import SimpleNamespace
+    from deepresearch_agent.harness.runtime_persistence import RuntimePersistMixin
+
+    runtime = rig.runtime()
+    context = await runtime._load_context(rig.id)
+    context.plan_version = 1
+    task = TaskNode(task_id="tg1_l1proof", task_type="web_search", source_mode="web",
+                    description=task_query, parameters={"query": task_query})
+    persisted_attempt = row_attempt if row_attempt is not None else pending_attempt
+    call_id = row_call_id or f"call-{rig.id}-{task.task_id}-a{persisted_attempt}"
+    now = utc_now_iso()
+    async with rig.db.transaction() as session:
+        session.add(PlanModel(plan_id="plan-l1proof", run_id=rig.id, version=1, status="executing",
+                              plan_json="{}", created_at=now, updated_at=now))
+        session.add(TaskModel(task_id=task.task_id, run_id=rig.id, plan_id="plan-l1proof",
+                              task_type=task.task_type, source_mode=task.source_mode, status="running",
+                              task_json=json_text(task.model_dump(mode="json")), created_at=now, updated_at=now))
+        if insert_l1:
+            session.add(ToolCallModel(
+                tool_call_id=call_id, run_id=rig.id, task_id=task.task_id,
+                tool_name=row_tool, source_mode=row_source, status=row_status,
+                args_json=json_text(row_args if row_args is not None else {"query": task_query}),
+                result_json=json_text({"retrieval_results": []}) if row_status == "completed" else None,
+                created_at=now, completed_at=now if row_status in {"completed", "failed"} else None,
+            ))
+    pending = PendingAction(
+        task=task.model_dump(mode="json"),
+        rubric=build_task_rubric(task.task_id, description=task.description, source_mode="web", min_evidence=0).model_dump(mode="json"),
+        attempt=pending_attempt, plan_generation=pending_generation,
+    )
+    driver = SimpleNamespace(coreact_loop=CoreActLoopState(pending_batch=[pending]), state=None)
+    await RuntimePersistMixin._recover_partial_attempts(runtime, context, driver)
+    return driver, pending, call_id
+
+
+@pytest.mark.asyncio
+async def test_l1_preflight_reconstructs_same_generation_terminal_call_read_only(rig):
+    driver, pending, call_id = await _prepare_l1_preflight(
+        rig, pending_attempt=2, task_query="corrected query", row_args={"query": "corrected query"},
+    )
+    record = driver._recovered_attempts[pending.attempt_key]
+    assert record.tool_calls[0].tool_call_id == call_id
+    assert record.tool_calls[0].args == {"query": "corrected query"}
+    async with rig.db.sessions() as session:
+        assert len(list((await session.scalars(select(ToolCallModel).where(ToolCallModel.run_id == rig.id))).all())) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper", ["attempt", "generation", "args", "tool", "source"])
+async def test_l1_preflight_rejects_mismatched_identity_or_request(rig, tamper):
+    from deepresearch_agent.harness.errors import AppError
+
+    kwargs = {}
+    if tamper == "attempt":
+        kwargs["pending_attempt"] = 2
+        kwargs["row_attempt"] = 2
+        kwargs["row_call_id"] = f"call-{rig.id}-other-task-a2"
+    elif tamper == "generation":
+        kwargs["pending_generation"] = 2
+    elif tamper == "args":
+        kwargs["row_args"] = []
+    elif tamper == "tool":
+        kwargs["row_tool"] = "scholar_search"
+    elif tamper == "source":
+        kwargs["row_source"] = "scholar"
+    with pytest.raises(AppError):
+        await _prepare_l1_preflight(rig, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_missing_l1_is_inconclusive_and_does_not_create_recovered_attempt(rig):
+    driver, pending, _ = await _prepare_l1_preflight(rig, insert_l1=False)
+    assert driver._recovered_attempts == {}
+    assert pending.attempt_key not in driver._recovered_attempts

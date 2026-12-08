@@ -11,7 +11,7 @@ from sqlalchemy import select
 from deepresearch_agent.harness.budgets import BudgetManager
 from deepresearch_agent.harness.run_context import RunContext
 from deepresearch_agent.context.artifact_edit import ArtifactEditContextBuilder
-from deepresearch_agent.persistence.models import EvidenceModel, RunEventModel, ToolCallModel
+from deepresearch_agent.persistence.models import EvidenceModel, PlanModel, RunEventModel, TaskModel, ToolCallModel
 from deepresearch_agent.persistence.repositories import CheckpointRepository, EventRepository, EvidenceRepository
 from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
 
@@ -229,31 +229,72 @@ class RuntimePersistMixin:
         if loop is None or self.trajectory is None:
             return
         recovered = {}
+        inflight = [item for item in loop.inflight_items() if item.attempt_key not in loop.committed_action_attempts]
+        task_ids = {item.task.get("task_id") for item in inflight if isinstance(item.task, dict) and item.task.get("task_id")}
+        call_ids = {
+            f"call-{context.run_id}-{item.task['task_id']}-a{item.attempt}"
+            for item in inflight if isinstance(item.task, dict) and item.task.get("task_id")
+        }
         async with self.runs.database.sessions() as session:
             rows = {row.tool_call_id: row for row in await session.scalars(
-                select(ToolCallModel).where(ToolCallModel.run_id == context.run_id),
-            )}
-            for item in loop.inflight_items():
-                if item.attempt_key in loop.committed_action_attempts:
-                    continue
+                select(ToolCallModel).where(
+                    (ToolCallModel.tool_call_id.in_(call_ids))
+                    | (ToolCallModel.task_id.in_(task_ids))
+                ),
+            )} if call_ids else {}
+            task_rows = {row.task_id: row for row in await session.scalars(
+                select(TaskModel).where(TaskModel.task_id.in_(task_ids)),
+            )} if task_ids else {}
+            plan_ids = {row.plan_id for row in task_rows.values()}
+            plans = {row.plan_id: row for row in await session.scalars(
+                select(PlanModel).where(PlanModel.plan_id.in_(plan_ids)),
+            )} if plan_ids else {}
+            for item in inflight:
                 task = TaskNode.model_validate(item.task)
                 validate_action_admission(context, task)
                 call_id = f"call-{context.run_id}-{task.task_id}-a{item.attempt}"
                 row = rows.get(call_id)
+                # Absence is explicitly inconclusive: it is not proof that dispatch did not occur.
                 if row is None:
+                    conflicting = any(
+                        candidate.task_id == task.task_id
+                        and candidate.tool_call_id.endswith(f"-a{item.attempt}")
+                        for candidate in rows.values()
+                    )
+                    if conflicting:
+                        raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用 attempt 身份冲突")
                     continue
-                if row.task_id != task.task_id or row.tool_name != task.task_type or row.source_mode != task.source_mode:
-                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用与在途动作不匹配")
+                task_row = task_rows.get(task.task_id)
+                plan_row = plans.get(task_row.plan_id) if task_row is not None else None
+                if (row.run_id != context.run_id or row.task_id != task.task_id
+                        or task_row is None or task_row.run_id != context.run_id
+                        or plan_row is None or plan_row.run_id != context.run_id
+                        or plan_row.version != item.plan_generation
+                        or task_row.plan_id != plan_row.plan_id
+                        or row.tool_call_id != call_id or row.tool_name != task.task_type
+                        or row.source_mode != task.source_mode):
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用与在途动作身份不匹配")
+                try:
+                    args = json.loads(row.args_json)
+                except (TypeError, ValueError) as exc:
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用参数无效") from exc
+                from deepresearch_agent.agents.multi_agent.executor.base_executor import BaseExecutor
+                expected_args = BaseExecutor.build_default_inputs(None, task)
+                if not isinstance(args, dict) or args != expected_args:
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用参数与在途动作不匹配")
                 if row.status == "prepared":
                     continue
                 if row.status not in {"completed", "failed"}:
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具调用状态无效")
-                result = json.loads(row.result_json) if row.result_json else None
+                try:
+                    result = json.loads(row.result_json) if row.result_json else None
+                except (TypeError, ValueError) as exc:
+                    raise AppError(ErrorCode.CONFIGURATION_INVALID, "持久化工具结果无效") from exc
                 saved = list(await session.scalars(select(EvidenceModel).where(
                     EvidenceModel.run_id == context.run_id, EvidenceModel.tool_call_id == call_id,
                 )))
                 entries = result.get("retrieval_results") if isinstance(result, dict) else None
-                if row.status == "completed" and not isinstance(entries, list):
+                if row.status == "completed" and (not isinstance(result, dict) or not isinstance(entries, list)):
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "旧工具结果缺少可归属的检索记录")
                 evidence = [RetrievalResult.from_dict(entry) for entry in entries or []]
                 assigned = self.evidence_ledger.assign(run_id=context.run_id, task_id=task.task_id, tool_call_id=call_id,
@@ -262,9 +303,9 @@ class RuntimePersistMixin:
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "旧持久证据无法与工具结果对应")
                 recovered[item.attempt_key] = ExecutionRecord(
                     task_id=task.task_id, session_id=context.session_id, worker_type="retrieval_executor",
-                    inputs={"payload": json.loads(row.args_json), "task": item.task}, evidence=evidence,
+                    inputs={"payload": args, "task": item.task}, evidence=evidence,
                     tool_calls=[ToolCall(tool_call_id=call_id, tool_name=row.tool_name, source_mode=row.source_mode,
-                                         args=json.loads(row.args_json), result=result,
+                                         args=args, result=result,
                                          status="failed" if row.status == "failed" else "success")],
                 )
         driver._recovered_attempts = recovered
