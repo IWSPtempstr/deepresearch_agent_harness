@@ -12,6 +12,7 @@ import asyncio
 import copy
 import json
 import logging
+import uuid
 from typing import Any
 from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionRecord
 from deepresearch_agent.harness.brief_gate import validate_action_admission
@@ -411,11 +412,37 @@ class CoreActLoopMixin:
             # T-404：派发前把**全部批内动作**写入可持久化游标（intent）——崩溃恢复
             # 不丢次要动作。pending_action 保留为批首动作（旧快照兼容读取）。
             self.coreact_loop.phase = "act"
-            self.coreact_loop.pending_batch = [
-                PendingAction(
+            prior_pending = {
+                item.attempt_key: item.model_copy(deep=True)
+                for item in [*self.coreact_loop.pending_batch, self.coreact_loop.pending_action]
+                if item is not None
+            }
+            batch_id = str(uuid.uuid4())
+            batch_query_baseline = list(recent_queries)
+            batch_ledger_prefix = sorted(self._coreact_ledger_ids())
+            verifier_policy = {
+                "mode": "semantic_optional" if semantic_allowed else "deterministic",
+                "verifier_version": str(getattr(verifier, "version", "unknown")),
+                "semantic_allowed": bool(semantic_allowed),
+                "semantic_required": False,
+                "rubric_semantic_check": any(action.rubric.semantic_check for action in admitted),
+            }
+            pending_batch = []
+            for batch_pos, action in enumerate(admitted):
+                key = attempt_key(action.action_id, action.attempt)
+                previous = prior_pending.get(key)
+                if previous is not None and previous.batch_id is not None:
+                    pending_batch.append(previous)
+                    continue
+                pending_batch.append(PendingAction(
                     task=action.task.model_dump(mode="json"), rubric=action.rubric.model_dump(mode="json"),
                     attempt=action.attempt,
                     plan_generation=self.context.plan_version,
+                    batch_id=batch_id,
+                    batch_pos=batch_pos,
+                    batch_executed_queries=batch_query_baseline,
+                    batch_prior_ledger_ids=batch_ledger_prefix,
+                    verifier_policy=verifier_policy,
                     # RG-03：冻结指导与动作前判定随 intent 持久化（崩溃恢复不丢）
                     guidance=(
                         action.guidance.model_dump(mode="json")
@@ -425,10 +452,13 @@ class CoreActLoopMixin:
                         pre_verdicts[action.action_id].model_dump(mode="json")
                         if action.action_id in pre_verdicts else None
                     ),
-                )
-                for action in admitted
-            ]
+                ))
+            self.coreact_loop.pending_batch = pending_batch
             self.coreact_loop.pending_action = self.coreact_loop.pending_batch[0]
+            frozen_pending_by_action = {
+                f"action_{item.task.get('task_id', '')}": item.model_copy(deep=True)
+                for item in self.coreact_loop.pending_batch
+            }
             if self.step_commit is not None and (not resumed_only or self.context.workflow_state.get("replan_state")):
                 plan_for_intent = self.state.plan
                 if isinstance(plan_for_intent, PlanSpec):
@@ -936,10 +966,12 @@ class CoreActLoopMixin:
                 return None
             self.context.budget_usage.task_retries += 1
             self.coreact_loop.phase = "act"
-            self.coreact_loop.pending_action = PendingAction(
+            original_pending = frozen_pending_by_action.get(action.action_id)
+            if original_pending is None:
+                raise AppError(ErrorCode.CONFIGURATION_INVALID, "修正重试缺少原始批次 intent")
+            self.coreact_loop.pending_action = original_pending.retry_copy(
                 task=retry_task.model_dump(mode="json"), rubric=br.model_dump(mode="json"),
-                attempt=action.attempt + 1, retry_reason=failure_reason,
-                plan_generation=self.context.plan_version,
+                retry_reason=failure_reason,
                 guidance=(
                     action.guidance.model_dump(mode="json")
                     if getattr(action, "guidance", None) is not None else None

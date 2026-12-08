@@ -53,6 +53,12 @@ class PendingAction(BaseModel):
     retry_reason: Optional[str] = None
     guidance: Optional[Dict[str, Any]] = None
     pre_verification: Optional[Dict[str, Any]] = None
+    # Frozen batch-level provenance; absent legacy fields remain explicitly unknown.
+    batch_id: Optional[str] = None
+    batch_pos: Optional[int] = Field(default=None, ge=0)
+    batch_executed_queries: Optional[list[str]] = None
+    batch_prior_ledger_ids: Optional[list[str]] = None
+    verifier_policy: Optional[Dict[str, Any]] = None
 
     @property
     def action_id(self) -> str:
@@ -65,6 +71,24 @@ class PendingAction(BaseModel):
     @property
     def rubric_id(self) -> str:
         return str(self.rubric.get("rubric_id") or "")
+
+    def retry_copy(
+        self,
+        *,
+        task: Dict[str, Any],
+        rubric: Dict[str, Any],
+        retry_reason: str,
+        guidance: Optional[Dict[str, Any]],
+        pre_verification: Optional[Dict[str, Any]],
+    ) -> "PendingAction":
+        return self.model_copy(deep=True, update={
+            "task": task,
+            "rubric": rubric,
+            "attempt": self.attempt + 1,
+            "retry_reason": retry_reason,
+            "guidance": guidance,
+            "pre_verification": pre_verification,
+        })
 
 
 class ObservedUnknown(BaseModel):

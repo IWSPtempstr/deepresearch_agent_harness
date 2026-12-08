@@ -284,8 +284,25 @@ class TestCoreActE2E:
         ])
         orchestrator_a = FakeOrchestrator(llm_a)
         runtime_box = {}
+        frozen_intents = []
 
         class PauseAfterFirstCommitDriver(PlanExecuteReportDriver):
+            @property
+            def _intent_persist(self):
+                return getattr(self, "_wrapped_intent_persist", None)
+
+            @_intent_persist.setter
+            def _intent_persist(self, callback):
+                if callback is None:
+                    self._wrapped_intent_persist = None
+                    return
+
+                async def _wrapped(driver):
+                    await callback(driver)
+                    frozen_intents.append(driver.snapshot()["coreact"]["pending_batch"])
+
+                self._wrapped_intent_persist = _wrapped
+
             @property
             def step_commit(self):
                 return getattr(self, "_wrapped_step_commit", None)
@@ -312,6 +329,14 @@ class TestCoreActE2E:
         paused_context = await runtime_a.execute_run(run_id)
         assert paused_context.status.value == "paused"
         assert [task.task_id for task in orchestrator_a.executed] == [first_id]
+        frozen_pending = frozen_intents[0]
+        assert len(frozen_pending) == 1
+        assert frozen_pending[0]["batch_id"]
+        assert frozen_pending[0]["batch_pos"] == 0
+        assert frozen_pending[0]["batch_executed_queries"] == []
+        assert isinstance(frozen_pending[0]["batch_prior_ledger_ids"], list)
+        assert frozen_pending[0]["verifier_policy"]["mode"] in {"deterministic", "semantic_optional"}
+        assert frozen_pending[0]["verifier_policy"]["verifier_version"] == "coreact_verifier_v1"
         stored_evidence_before_resume = await EvidenceRepository(database).list_for_run(run_id)
         assert len(stored_evidence_before_resume) == 1
         ev1_id = stored_evidence_before_resume[0].evidence_id

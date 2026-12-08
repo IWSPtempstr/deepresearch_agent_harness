@@ -75,6 +75,29 @@ def test_malformed_observed_unknown_marker_fails_closed():
     assert exc.value.code is ErrorCode.CONFIGURATION_INVALID
 
 
+def test_pending_retry_copy_preserves_frozen_batch_and_verifier_contract():
+    task = TaskNode(task_id="tg1_frozen001", task_type="web_search", source_mode="web",
+                    description="before", parameters={"query": "before"})
+    pending = PendingAction(
+        task=task.model_dump(mode="json"), rubric={"rubric_id": "r1"}, attempt=1,
+        plan_generation=1, batch_id="batch-1", batch_pos=2,
+        batch_executed_queries=["web_search:earlier"], batch_prior_ledger_ids=["ev_prior"],
+        verifier_policy={"mode": "deterministic", "verifier_version": "coreact_verifier_v1"},
+    )
+    retry_task = task.model_copy(deep=True)
+    retry_task.parameters = {"query": "corrected"}
+    retried = pending.retry_copy(
+        task=retry_task.model_dump(mode="json"), rubric={"rubric_id": "r1"}, retry_reason="retry",
+        guidance=None, pre_verification=None,
+    )
+    assert retried.attempt == 2
+    assert retried.task["parameters"]["query"] == "corrected"
+    assert retried.batch_id == pending.batch_id and retried.batch_pos == pending.batch_pos
+    assert retried.batch_executed_queries == pending.batch_executed_queries
+    assert retried.batch_prior_ledger_ids == pending.batch_prior_ledger_ids
+    assert retried.verifier_policy == pending.verifier_policy
+
+
 @pytest.mark.asyncio
 async def test_real_runtime_restart_does_not_redispatch_observed_unknown(rig):
     runtime = rig.runtime()
