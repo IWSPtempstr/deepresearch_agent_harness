@@ -2,10 +2,15 @@
 
 import hashlib
 import os
+import re
+import stat
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from deepresearch_agent.harness.errors import AppError, ErrorCode
 
@@ -17,6 +22,12 @@ class StoredArtifact:
     mime_type: str
     size_bytes: int
     sha256: str
+    content_proof_version: str | None = None
+
+    @property
+    def artifact_sha256(self) -> str:
+        """Protocol name for the verified digest; ``sha256`` remains compatible."""
+        return self.sha256
 
 
 class ArtifactStore:
@@ -31,6 +42,139 @@ class ArtifactStore:
         except ValueError as exc:
             raise AppError(ErrorCode.ARTIFACT_PATH_INVALID, "Artifact 路径超出允许根目录") from exc
         return candidate
+
+    @staticmethod
+    def _validate_sha256(value: str) -> str:
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-fA-F]{64}", value) is None:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 摘要必须是 64 位十六进制 SHA-256")
+        return value.lower()
+
+    def _immutable_target(self, relative_path: str | Path) -> Path:
+        path = Path(relative_path)
+        if path.is_absolute() or path.name in ("", "..") or "\0" in os.fspath(path):
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 相对路径无效")
+        try:
+            return self._resolve(path.parent) / path.name
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 相对路径无效") from exc
+
+    @staticmethod
+    def _fsync_directory(directory: Path) -> None:
+        if not hasattr(os, "O_DIRECTORY"):
+            raise NotImplementedError("directory sync is unavailable")
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    @contextmanager
+    def _open_published_file(target: Path) -> Iterator[BinaryIO]:
+        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+            raise NotImplementedError("safe artifact file open is unavailable")
+        descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 必须是普通文件")
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                yield handle
+        finally:
+            os.close(descriptor)
+
+    def _sync_root_chain(self) -> None:
+        if not self.root.is_dir():
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 根目录不存在")
+        try:
+            self._fsync_directory(self.root)
+            for ancestor in self.root.parents:
+                self._fsync_directory(ancestor)
+        except (OSError, NotImplementedError) as exc:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 根目录耐久化失败") from exc
+
+    def write_immutable_bytes(
+        self,
+        relative_path: str | Path,
+        content: bytes,
+        *,
+        sha256: str,
+        mime_type: str = "application/octet-stream",
+        content_proof_version: str | None = None,
+    ) -> StoredArtifact:
+        """Publish durably and return the full file SHA-256 and canonical default ID.
+
+        The controlled Tavily caller generates ``tavily_v1`` proof metadata and
+        supplies its version here. The store carries the version and verifies the
+        file bytes. ``StoredArtifact.sha256`` is the caller's ``artifact_sha256``.
+        """
+        self._sync_root_chain()
+        digest = self._validate_sha256(sha256)
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 内容与摘要不一致")
+        target = self._immutable_target(relative_path)
+        canonical_path = target.relative_to(self.root).as_posix()
+        artifact_id = "art_" + hashlib.sha256(os.fsencode(f"{canonical_path}:{digest}")).hexdigest()[:32]
+        temporary_path = None
+        try:
+            directory = self.root
+            for part in target.parent.relative_to(self.root).parts:
+                child = directory / part
+                child.mkdir(exist_ok=True)
+                # If another writer made the entry, it may still need to sync its parent.
+                self._fsync_directory(directory)
+                directory = child
+
+            with tempfile.NamedTemporaryFile(prefix=".artifact-", dir=target.parent, delete=False) as handle:
+                temporary_path = Path(handle.name)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            try:
+                if not hasattr(os, "link"):
+                    raise NotImplementedError("hard-link publication is unavailable")
+                os.link(temporary_path, target)
+            except FileExistsError:
+                temporary_path.unlink()
+                temporary_path = None
+                with self._open_published_file(target) as handle:
+                    if handle.read() != content:
+                        raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 同路径内容冲突")
+                    os.fsync(handle.fileno())
+            else:
+                temporary_path.unlink()
+                temporary_path = None
+
+            while directory != self.root:
+                self._fsync_directory(directory)
+                directory = directory.parent
+            self._fsync_directory(self.root)
+        except (OSError, NotImplementedError) as exc:
+            raise AppError(
+                ErrorCode.ARTIFACT_INTEGRITY_FAILED,
+                "Artifact 发布或同步失败",
+                details={"relative_path": canonical_path},
+            ) from exc
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return StoredArtifact(artifact_id, canonical_path, mime_type, len(content), digest, content_proof_version)
+
+    def read_strict(self, relative_path: str | Path, expected_sha256: str) -> bytes:
+        """Read only when the registered SHA-256 is present, valid, and exact."""
+        digest = self._validate_sha256(expected_sha256)
+        target = self._immutable_target(relative_path)
+        try:
+            with self._open_published_file(target) as handle:
+                content = handle.read()
+        except (OSError, NotImplementedError) as exc:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 内容校验失败：无法读取文件") from exc
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 内容校验失败：文件与登记摘要不一致")
+        return content
 
     def write_bytes(self, relative_path: str | Path, content: bytes, *, mime_type: str = "application/octet-stream") -> StoredArtifact:
         target = self._resolve(relative_path)

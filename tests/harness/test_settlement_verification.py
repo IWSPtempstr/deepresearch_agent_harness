@@ -1,3 +1,10 @@
+import errno
+import hashlib
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event, current_thread
+
 from deepresearch_agent.persistence.repositories.trajectory import compact_task_id
 
 
@@ -33,6 +40,7 @@ from deepresearch_agent.harness.coreact_state import (
 )
 from deepresearch_agent.harness.action_models import canonical_sha256
 from deepresearch_agent.harness.errors import AppError, ErrorCode
+from deepresearch_agent.persistence.artifact_store import ArtifactStore
 from deepresearch_agent.persistence.models import CheckpointModel, EvidenceModel, PlanModel, RunEventModel, TaskModel, ToolCallModel
 from deepresearch_agent.persistence.repositories.trajectory import CheckpointRepository
 from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
@@ -384,3 +392,340 @@ async def test_missing_l1_is_inconclusive_and_does_not_create_recovered_attempt(
     driver, pending, _ = await _prepare_l1_preflight(rig, insert_l1=False)
     assert driver._recovered_attempts == {}
     assert pending.attempt_key not in driver._recovered_attempts
+
+
+@pytest.fixture
+def artifact_store(tmp_path):
+    return ArtifactStore(tmp_path / "artifacts")
+
+
+def _synced_path(fd):
+    return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+
+def test_content_addressed_write_has_stable_path_and_digest_identity(artifact_store):
+    content = b"settled artifact"
+    digest = hashlib.sha256(content).hexdigest()
+    first = artifact_store.write_immutable_bytes("runs/r1/report.md", content, sha256=digest)
+    second = artifact_store.write_immutable_bytes("runs/r1/./report.md", content, sha256=digest.upper())
+    other = artifact_store.write_immutable_bytes("runs/r2/report.md", content, sha256=digest)
+
+    assert first == second
+    assert first.relative_path == "runs/r1/report.md"
+    assert first.sha256 == digest
+    assert first.artifact_id != other.artifact_id
+    assert first.artifact_id == "art_39469df42ce1e8e1db63ca80199e1a73"
+    assert artifact_store.read_strict(first.relative_path, digest.upper()) == content
+
+
+def test_0711_ancestor_preserves_legacy_permissions_but_blocks_immutable_publish(tmp_path, monkeypatch):
+    ancestor = tmp_path / "traverse-only"
+    ancestor.mkdir(mode=0o711)
+    root = ancestor / "artifacts"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    store = ArtifactStore(root)
+    original_open = os.open
+
+    def deny_ancestor_directory_read(path, flags, *args, **kwargs):
+        if Path(path) == ancestor and flags & os.O_DIRECTORY:
+            raise PermissionError(errno.EACCES, "search-only ancestor")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_ancestor_directory_read)
+    legacy = store.write_text("normal/report.txt", "legacy-compatible")
+    assert store.read_verified(legacy.relative_path, "") == b"legacy-compatible"
+    assert store.verify(legacy.relative_path, legacy.sha256)
+
+    content = b"immutable"
+    with pytest.raises(AppError) as exc:
+        store.write_immutable_bytes("run/tavily/call/result.json", content, sha256=hashlib.sha256(content).hexdigest())
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    assert exc.value.__cause__.errno == errno.EACCES
+    assert not (root / "run").exists()
+
+
+def test_immutable_write_returns_provider_supplied_proof_version(artifact_store):
+    content = b"{}"
+    digest = hashlib.sha256(content).hexdigest()
+    path = f"run/tavily/call/{digest[:16]}.json"
+
+    stored = artifact_store.write_immutable_bytes(
+        path, content, sha256=digest, mime_type="application/json", content_proof_version="tavily_v1",
+    )
+    assert stored.sha256 == digest
+    assert stored.artifact_sha256 == digest
+    assert stored.content_proof_version == "tavily_v1"
+    assert artifact_store.write_immutable_bytes(path, content, sha256=digest).content_proof_version is None
+    assert artifact_store.write_bytes("ordinary", content).content_proof_version is None
+
+
+def test_artifact_root_retry_after_partial_mkdir_syncs_leftover_ancestor(tmp_path, monkeypatch):
+    root = tmp_path / "new-parent" / "new-root"
+    original_mkdir = Path.mkdir
+    original_fsync = os.fsync
+    synced = []
+
+    def fail_root_mkdir(path, *args, **kwargs):
+        if path == root:
+            original_mkdir(root.parent)
+            raise OSError(errno.EIO, "simulated mkdir failure after creating the parent")
+        return original_mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", fail_root_mkdir)
+        with pytest.raises(OSError) as exc:
+            ArtifactStore(root)
+        assert exc.value.errno == errno.EIO
+    assert root.parent.is_dir()
+    assert not root.exists()
+
+    def record_fsync(fd):
+        synced.append(_synced_path(fd))
+        original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    store = ArtifactStore(root)
+    content = b"artifact"
+    digest = hashlib.sha256(content).hexdigest()
+    store.write_immutable_bytes("out", content, sha256=digest)
+    assert synced[:len([root, *root.parents])] == [root, *root.parents]
+
+
+def test_artifact_root_duplicate_construction_keeps_legacy_path_read_only_compatible(tmp_path, monkeypatch):
+    root = tmp_path / "new-parent" / "new-root"
+    ArtifactStore(root)
+    original_open = os.open
+
+    def deny_directory_sync(path, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            raise PermissionError(errno.EACCES, "directory read denied")
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", deny_directory_sync)
+        store = ArtifactStore(root)
+        stored = store.write_text("ordinary.txt", "legacy")
+        assert store.read_verified(stored.relative_path, "") == b"legacy"
+
+    synced = []
+    original_fsync = os.fsync
+
+    def record_fsync(fd):
+        synced.append(_synced_path(fd))
+        original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    content = b"immutable"
+    digest = hashlib.sha256(content).hexdigest()
+    store.write_immutable_bytes("out", content, sha256=digest)
+    assert synced[:len([root, *root.parents])] == [root, *root.parents]
+
+
+def test_artifact_root_fsync_failure_is_retried_before_immutable_publish_succeeds(tmp_path, monkeypatch):
+    root = tmp_path / "new-parent" / "new-root"
+    store = ArtifactStore(root)
+    original_fsync = os.fsync
+    failed = []
+    content = b"artifact"
+    digest = hashlib.sha256(content).hexdigest()
+
+    def fail_parent_once(fd):
+        directory = _synced_path(fd)
+        if directory == root.parent and not failed:
+            failed.append(directory)
+            raise OSError(errno.EIO, "simulated parent fsync failure")
+        original_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_parent_once)
+        with pytest.raises(AppError) as exc:
+            store.write_immutable_bytes("out", content, sha256=digest)
+        assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+        assert exc.value.__cause__.errno == errno.EIO
+        assert not (root / "out").exists()
+
+    synced = []
+
+    def record_fsync(fd):
+        synced.append(_synced_path(fd))
+        original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    assert store.write_immutable_bytes("out", content, sha256=digest).sha256 == digest
+    assert synced[:len([root, *root.parents])] == [root, *root.parents]
+
+
+def test_content_addressed_write_rejects_same_path_with_different_content(artifact_store):
+    first_content = b"first"
+    first_digest = hashlib.sha256(first_content).hexdigest()
+    artifact_store.write_immutable_bytes("same/path", first_content, sha256=first_digest)
+    second_content = b"second"
+
+    with pytest.raises(AppError) as exc:
+        artifact_store.write_immutable_bytes("same/path", second_content, sha256=hashlib.sha256(second_content).hexdigest())
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    assert artifact_store.read_strict("same/path", first_digest) == first_content
+    assert sorted(path.name for path in (artifact_store.root / "same").iterdir()) == ["path"]
+
+
+@pytest.mark.parametrize("fail_ancestor", [False, True], ids=["reuse", "ancestor-failure"])
+def test_immutable_concurrent_loser_syncs_before_winner(artifact_store, monkeypatch, fail_ancestor):
+    content = b"concurrent publication"
+    digest = hashlib.sha256(content).hexdigest()
+    path = "runs/r1/out"
+    target = artifact_store.root / path
+    original_link = os.link
+    original_fsync = os.fsync
+    winner_linked = Event()
+    release_winner = Event()
+    loser_thread = current_thread()
+    loser_reuses = False
+    loser_post_link_syncs = []
+
+    def pause_winner_after_link(source, destination):
+        nonlocal loser_reuses
+        if current_thread() is loser_thread:
+            try:
+                original_link(source, destination)
+            except FileExistsError:
+                loser_reuses = True
+                raise
+        else:
+            original_link(source, destination)
+            winner_linked.set()
+            assert release_winner.wait(timeout=10)
+
+    def record_loser_fsync(fd):
+        if current_thread() is loser_thread and loser_reuses:
+            path = _synced_path(fd)
+            loser_post_link_syncs.append(path)
+            if fail_ancestor and path == target.parent.parent:
+                raise OSError(errno.EIO, "simulated loser ancestor sync failure")
+        original_fsync(fd)
+
+    monkeypatch.setattr(os, "link", pause_winner_after_link)
+    monkeypatch.setattr(os, "fsync", record_loser_fsync)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        winner = pool.submit(artifact_store.write_immutable_bytes, path, content, sha256=digest)
+        try:
+            assert winner_linked.wait(timeout=5)
+            assert target.is_file()
+            if fail_ancestor:
+                with pytest.raises(AppError) as exc:
+                    artifact_store.write_immutable_bytes(path, content, sha256=digest)
+                assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+                assert exc.value.__cause__.errno == errno.EIO
+                assert loser_post_link_syncs == [target, target.parent, target.parent.parent]
+            else:
+                loser = artifact_store.write_immutable_bytes(path, content, sha256=digest)
+                assert loser_post_link_syncs == [target, target.parent, target.parent.parent, artifact_store.root]
+            assert loser_reuses
+            assert not winner.done()
+        finally:
+            release_winner.set()
+        first = winner.result(timeout=5)
+
+    if not fail_ancestor:
+        assert first == loser
+    assert artifact_store.read_strict(path, digest) == content
+    assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["publish", "reuse"])
+def test_content_addressed_write_syncs_leaf_to_durable_root(artifact_store, monkeypatch, reuse):
+    content = b"ordered durability"
+    digest = hashlib.sha256(content).hexdigest()
+    target = artifact_store.root / "a/b/out"
+    if reuse:
+        artifact_store.write_immutable_bytes("a/b/out", content, sha256=digest)
+    synced = []
+    original_fsync = os.fsync
+    original_link = os.link
+
+    def record_fsync(fd):
+        synced.append(_synced_path(fd))
+        original_fsync(fd)
+
+    def record_link(source, destination):
+        synced.append("link")
+        original_link(source, destination)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(os, "link", record_link)
+    artifact_store.write_immutable_bytes("a/b/out", content, sha256=digest)
+
+    root_chain = [artifact_store.root, *artifact_store.root.parents]
+    assert synced[:len(root_chain)] == root_chain
+    offset = len(root_chain)
+    assert synced[offset] == artifact_store.root
+    assert synced[offset + 1] == target.parent.parent
+    assert synced[offset + 2].parent == target.parent
+    assert synced[offset + 2].name.startswith(".artifact-")
+    assert synced[offset + 3] == "link"
+    file_sync = [target] if reuse else []
+    assert synced[offset + 4:] == [*file_sync, target.parent, target.parent.parent, artifact_store.root]
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["publish", "reuse"])
+def test_content_addressed_write_fails_closed_on_post_link_ancestor_fsync(artifact_store, monkeypatch, reuse):
+    content = b"retryable bytes"
+    digest = hashlib.sha256(content).hexdigest()
+    path = "a/b/out"
+    target = artifact_store.root / path
+    if reuse:
+        artifact_store.write_immutable_bytes(path, content, sha256=digest)
+    original_fsync = os.fsync
+
+    original_link = os.link
+    link_attempted = False
+
+    def fail_ancestor_sync(fd):
+        if link_attempted and _synced_path(fd) == target.parent.parent:
+            raise OSError(errno.EIO, "simulated ancestor sync failure")
+        original_fsync(fd)
+
+    def record_link(source, destination):
+        nonlocal link_attempted
+        link_attempted = True
+        original_link(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", record_link)
+        patch.setattr(os, "fsync", fail_ancestor_sync)
+        with pytest.raises(AppError) as exc:
+            artifact_store.write_immutable_bytes(path, content, sha256=digest)
+        assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+        assert exc.value.__cause__.errno == errno.EIO
+
+    assert artifact_store.write_immutable_bytes(path, content, sha256=digest).sha256 == digest
+
+
+def test_content_addressed_write_fails_closed_when_hard_links_are_unavailable(artifact_store, monkeypatch):
+    def unavailable(*args):
+        raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+    monkeypatch.setattr(os, "link", unavailable)
+    content = b"only hard links"
+    with pytest.raises(AppError) as exc:
+        artifact_store.write_immutable_bytes("out", content, sha256=hashlib.sha256(content).hexdigest())
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    assert list(artifact_store.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("digest", [None, "", "a" * 63, "g" * 64, "a" * 63 + "\n", "0" * 64])
+def test_strict_read_and_content_addressed_write_reject_unverified_digest(artifact_store, digest):
+    artifact_store.write_bytes("present", b"verified")
+    with pytest.raises(AppError) as read_error:
+        artifact_store.read_strict("present", digest)
+    assert read_error.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    with pytest.raises(AppError) as write_error:
+        artifact_store.write_immutable_bytes("new", b"verified", sha256=digest)
+    assert write_error.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    assert not (artifact_store.root / "new").exists()
+
+
+def test_strict_read_rejects_missing_file(artifact_store):
+    with pytest.raises(AppError) as exc:
+        artifact_store.read_strict("missing", hashlib.sha256(b"expected bytes").hexdigest())
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
