@@ -1,6 +1,8 @@
+import json
 import errno
 import hashlib
 import os
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, current_thread
@@ -18,7 +20,7 @@ def test_r29_compact_task_allocator_is_stable_and_bounded():
 
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionMetadata, ExecutionRecord
 from deepresearch_agent.agents.multi_agent.core.plan_spec import (
     AcceptanceCriteria,
@@ -40,8 +42,10 @@ from deepresearch_agent.harness.coreact_state import (
 )
 from deepresearch_agent.harness.action_models import canonical_sha256
 from deepresearch_agent.harness.errors import AppError, ErrorCode
-from deepresearch_agent.persistence.artifact_store import ArtifactStore
-from deepresearch_agent.persistence.models import CheckpointModel, EvidenceModel, PlanModel, RunEventModel, TaskModel, ToolCallModel
+from deepresearch_agent.harness.contracts import RunStatus
+from deepresearch_agent.harness.budgets import BudgetLimits, BudgetManager
+from deepresearch_agent.persistence.artifact_store import ArtifactStore, StoredArtifact
+from deepresearch_agent.persistence.models import ArtifactModel, CheckpointModel, EvidenceModel, PlanModel, RunEventModel, RunModel, TaskModel, ToolCallModel
 from deepresearch_agent.persistence.repositories.trajectory import CheckpointRepository
 from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
 from test_brief_gate import rig
@@ -729,3 +733,703 @@ def test_strict_read_rejects_missing_file(artifact_store):
     with pytest.raises(AppError) as exc:
         artifact_store.read_strict("missing", hashlib.sha256(b"expected bytes").hexdigest())
     assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+
+
+@pytest.mark.asyncio
+async def test_artifact_registration_preserves_legacy_id_and_rejects_path_rebind(rig, tmp_path):
+    from deepresearch_agent.persistence.repositories.trajectory import ArtifactRepository
+
+    content = b"raw tavily response"
+    digest = hashlib.sha256(content).hexdigest()
+    path = f"{rig.id}/tavily/call-1/{digest[:16]}.json"
+    store = ArtifactStore(tmp_path / "artifacts")
+    store.write_immutable_bytes(path, content, sha256=digest, content_proof_version="tavily_v1")
+    legacy_id = "art_legacy_random_id"
+    async with rig.db.transaction() as session:
+        session.add(ArtifactModel(
+            artifact_id=legacy_id, run_id=rig.id, relative_path=path,
+            mime_type="application/json", size_bytes=len(content), sha256=digest,
+            created_at=utc_now_iso(),
+        ))
+    canonical_id = "art_" + hashlib.sha256(f"{path}:{digest}".encode()).hexdigest()[:32]
+    proposed = StoredArtifact(canonical_id, path, "application/json", len(content), digest, "tavily_v1")
+    async with rig.db.transaction() as session:
+        registered = await ArtifactRepository.record_immutable_in_transaction(session, proposed, run_id=rig.id)
+    assert registered.artifact_id == legacy_id
+
+    conflict_digest = "0" * 64
+    conflicting = StoredArtifact(
+        "art_" + hashlib.sha256(f"{path}:{conflict_digest}".encode()).hexdigest()[:32],
+        path, proposed.mime_type, proposed.size_bytes, conflict_digest, "tavily_v1",
+    )
+    with pytest.raises(AppError) as exc:
+        async with rig.db.transaction() as session:
+            await ArtifactRepository.record_immutable_in_transaction(session, conflicting, run_id=rig.id)
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+
+
+@pytest.mark.asyncio
+async def test_artifact_and_terminal_l1_share_transaction_rollback(rig, tmp_path):
+    from deepresearch_agent.persistence.repositories.trajectory import ArtifactRepository
+
+    content = b"raw tavily response"
+    digest = hashlib.sha256(content).hexdigest()
+    path = f"{rig.id}/tavily/call-rollback/{digest[:16]}.json"
+    artifact = ArtifactStore(tmp_path / "artifacts").write_immutable_bytes(
+        path, content, sha256=digest, content_proof_version="tavily_v1",
+    )
+    with pytest.raises(RuntimeError, match="rollback probe"):
+        async with rig.db.transaction() as session:
+            await ArtifactRepository.record_immutable_in_transaction(session, artifact, run_id=rig.id)
+            session.add(ToolCallModel(
+                tool_call_id="call-r29-artifact-rollback", run_id=rig.id, task_id=None,
+                tool_name="web_search", source_mode="web", status="completed",
+                args_json="{}", result_json=json_text({"artifact_id": artifact.artifact_id}),
+                created_at=utc_now_iso(), completed_at=utc_now_iso(),
+            ))
+            raise RuntimeError("rollback probe")
+    async with rig.db.sessions() as session:
+        assert await session.get(ArtifactModel, artifact.artifact_id) is None
+        assert await session.get(ToolCallModel, "call-r29-artifact-rollback") is None
+    assert ArtifactStore(tmp_path / "artifacts").read_strict(path, digest) == content
+
+
+def test_tavily_raw_artifact_uses_full_json_digest_and_content_addressed_path(tmp_path):
+    from deepresearch_agent.harness.contracts import SourceMode
+    from deepresearch_agent.retrieval.base import ToolCallContext
+    from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+    store = ArtifactStore(tmp_path / "artifacts")
+    provider = TavilyProvider(api_key="offline-placeholder", client=object(), artifact_store=store, cache_dir=tmp_path / "cache")
+    context = ToolCallContext(run_id="run-r29", task_id="task-r29", tool_call_id="call-r29", source_mode=SourceMode.WEB)
+    raw = {"results": [{"url": "https://example.com", "content": "evidence"}], "response_time": 0.1}
+    reference = provider._store_raw(context, raw)
+    content = json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(content).hexdigest()
+
+    assert reference == {
+        "artifact_id": "art_" + hashlib.sha256(f"run-r29/tavily/call-r29/{digest[:16]}.json:{digest}".encode()).hexdigest()[:32],
+        "artifact_path": f"run-r29/tavily/call-r29/{digest[:16]}.json",
+        "artifact_sha256": digest,
+        "content_proof_version": "tavily_v1",
+        "artifact_size_bytes": str(len(content)),
+    }
+    assert store.read_strict(reference["artifact_path"], digest) == content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registry_conflict,late_failure,pre_registered", [
+    (False, False, True), (True, False, True), (False, True, False), (False, True, True),
+], ids=["commit", "atomic-conflict", "runtime-late-rollback", "historical-id-late-rollback"])
+async def test_tavily_artifact_and_terminal_l1_commit_with_legacy_id_references(
+    rig, tmp_path, monkeypatch, registry_conflict, late_failure, pre_registered,
+):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from deepresearch_agent.harness.contracts import SourceMode
+    from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionMetadata, ExecutionRecord, ToolCall
+    from deepresearch_agent.retrieval.base import SearchFilters, ToolCallContext
+    from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+    runtime = rig.runtime()
+    context = await runtime._load_context(rig.id)
+    context.status = RunStatus.EXECUTING
+    task_id = "tg1_artifact_rt"
+    call_id = "call-r29-artifact-a1"
+    raw_response = {"results": [{"url": "https://example.com", "content": "raw evidence"}]}
+
+    class OfflineClient:
+        def search(self, **kwargs):
+            return raw_response
+
+    provider = TavilyProvider(api_key="offline-placeholder", client=OfflineClient(), artifact_store=runtime.artifact_store, cache_dir=tmp_path / "provider-cache")
+    results = await provider.search(
+        "q", top_k=5, search_depth="advanced", filters=SearchFilters(),
+        call_context=ToolCallContext(run_id=rig.id, task_id=task_id, tool_call_id=call_id, source_mode=SourceMode.WEB),
+    )
+    result = results[0]
+    reference = result.metadata.extra
+    digest = reference["artifact_sha256"]
+    legacy_id = "art_legacy_runtime_random"
+    call_result = {
+        "provider": "tavily_search", "source_mode": "web", "retrieval_results": [result.to_dict()],
+    }
+    call = ToolCall(tool_name="web_search", tool_call_id=call_id, source_mode="web", args={"query": "q"}, result=call_result)
+    record = ExecutionRecord(
+        task_id=task_id, session_id=context.session_id, worker_type="retrieval_executor", inputs={},
+        tool_calls=[call], evidence=[result],
+        metadata=ExecutionMetadata(worker_type="retrieval_executor", environment={}),
+    )
+
+    retrieval_cache = {task_id: [result.to_dict()]}
+
+    class Driver:
+        state = SimpleNamespace(execution_context=SimpleNamespace(
+            retrieval_cache=retrieval_cache, intermediate_results={}, evidence_registry={},
+        ))
+
+        def execution_records(self):
+            return [record]
+
+        def evidence_results(self):
+            return [(task_id, call_id, "tavily_search", result)]
+
+        def snapshot(self):
+            return {
+                "coreact": {"committed_action_attempts": [call_id]},
+                "state": {"execution_context": {"retrieval_cache": deepcopy(retrieval_cache)}},
+            }
+
+        def plan_record(self):
+            return None
+
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    relative_path = reference["artifact_path"]
+    async with rig.db.transaction() as session:
+        await session.execute(update(RunModel).where(RunModel.run_id == rig.id).values(
+            status="executing", current_stage="executing", lease_owner="r29-artifact-test", lease_expires_at=expires,
+        ))
+        session.add(PlanModel(plan_id="plan_artifact_runtime", run_id=rig.id, version=1, status="executing", plan_json="{}", created_at=utc_now_iso(), updated_at=utc_now_iso()))
+        session.add(TaskModel(task_id=task_id, run_id=rig.id, plan_id="plan_artifact_runtime", task_type="web_search", source_mode="web", status="running", task_json="{}", created_at=utc_now_iso(), updated_at=utc_now_iso()))
+        if pre_registered:
+            session.add(ArtifactModel(
+                artifact_id=legacy_id, run_id=rig.id, relative_path=relative_path, mime_type="application/json",
+                size_bytes=int(reference["artifact_size_bytes"]), sha256=("0" * 64 if registry_conflict else digest), created_at=utc_now_iso(),
+            ))
+
+    if registry_conflict:
+        with pytest.raises(AppError) as exc:
+            await runtime._commit_coreact_step(context, Driver(), BudgetManager(BudgetLimits()), owner="r29-artifact-test")
+        assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+        async with rig.db.sessions() as session:
+            assert await session.get(ToolCallModel, call_id) is None
+            assert list(await session.scalars(select(EvidenceModel).where(EvidenceModel.run_id == rig.id, EvidenceModel.tool_call_id == call_id))) == []
+            artifact = (await session.execute(select(ArtifactModel).where(ArtifactModel.relative_path == relative_path))).scalar_one()
+        assert artifact.artifact_id == legacy_id and artifact.sha256 == "0" * 64
+        return
+
+    if late_failure:
+        original_save = CheckpointRepository.save_in_transaction
+        driver = Driver()
+        budget = BudgetManager(BudgetLimits(), context.budget_usage)
+        default_id = reference["artifact_id"]
+        expected_id = legacy_id if pre_registered else default_id
+        before_context = context.model_dump()
+        before_record = record.model_dump()
+        before_cache = deepcopy(retrieval_cache)
+        before_checkpoint = await runtime.checkpoints.repository.latest(rig.id)
+
+        async def fail_after_checkpoint_flush(*args, **kwargs):
+            checkpoint = await original_save(*args, **kwargs)
+            checkpoint_state = json.loads(checkpoint.state_json)["workflow_state"]
+            staged_cache = checkpoint_state["state"]["execution_context"]["retrieval_cache"]
+            assert staged_cache[task_id][0]["metadata"]["extra"]["artifact_id"] == expected_id
+            raise RuntimeError("late checkpoint persistence fault")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(CheckpointRepository, "save_in_transaction", staticmethod(fail_after_checkpoint_flush))
+            with pytest.raises(RuntimeError, match="late checkpoint persistence fault"):
+                await runtime._commit_coreact_step(context, driver, budget, owner="r29-artifact-test")
+        async with rig.db.sessions() as session:
+            artifact = await session.scalar(select(ArtifactModel).where(ArtifactModel.relative_path == relative_path))
+            assert (artifact.artifact_id if artifact else None) == (legacy_id if pre_registered else None)
+            assert await session.get(ToolCallModel, call_id) is None
+            assert list(await session.scalars(select(EvidenceModel).where(EvidenceModel.tool_call_id == call_id))) == []
+        checkpoint = await runtime.checkpoints.repository.latest(rig.id)
+        assert (checkpoint.checkpoint_id if checkpoint else None) == (
+            before_checkpoint.checkpoint_id if before_checkpoint else None
+        )
+        assert runtime.artifact_store.read_strict(relative_path, digest)
+        assert context.model_dump() == before_context
+        assert record.model_dump() == before_record
+        assert retrieval_cache == before_cache
+        assert budget.usage.tool_calls == before_context["budget_usage"]["tool_calls"]
+        proof = dict(
+            artifact_store=runtime.artifact_store, run_id=rig.id, tool_call_id=call_id,
+            relative_path=relative_path, sha256=digest, artifact_id=default_id,
+        )
+        assert TavilyProvider.has_current_artifact_proof(**proof)
+
+        await runtime._commit_coreact_step(context, driver, budget, owner="r29-artifact-test")
+        assert not TavilyProvider.has_current_artifact_proof(**proof)
+        async with rig.db.sessions() as session:
+            artifacts = list(await session.scalars(select(ArtifactModel).where(ArtifactModel.relative_path == relative_path)))
+            l1 = await session.get(ToolCallModel, call_id)
+            evidence_rows = list(await session.scalars(select(EvidenceModel).where(EvidenceModel.tool_call_id == call_id)))
+        assert [artifact.artifact_id for artifact in artifacts] == [expected_id]
+        assert l1.status == "completed"
+        assert json.loads(l1.result_json)["retrieval_results"][0]["metadata"]["extra"]["artifact_id"] == expected_id
+        assert [evidence.artifact_id for evidence in evidence_rows] == [expected_id]
+        assert retrieval_cache[task_id][0]["metadata"]["extra"]["artifact_id"] == expected_id
+        assert context.workflow_state["coreact"]["committed_action_attempts"] == [call_id]
+        assert budget.usage.tool_calls == before_context["budget_usage"]["tool_calls"] + 1
+        return
+
+    await runtime._commit_coreact_step(context, Driver(), BudgetManager(BudgetLimits()), owner="r29-artifact-test")
+    async with rig.db.sessions() as session:
+        artifact = (await session.execute(select(ArtifactModel).where(ArtifactModel.relative_path == relative_path))).scalar_one()
+        l1 = await session.get(ToolCallModel, call_id)
+        evidence_rows = list(await session.scalars(select(EvidenceModel).where(EvidenceModel.run_id == rig.id, EvidenceModel.tool_call_id == call_id)))
+    assert artifact.artifact_id == legacy_id
+    assert l1.status == "completed"
+    assert json.loads(l1.result_json)["retrieval_results"][0]["metadata"]["extra"]["artifact_id"] == legacy_id
+    assert len(evidence_rows) == 1 and evidence_rows[0].artifact_id == legacy_id
+
+    changed = provider._store_raw(
+        ToolCallContext(run_id=rig.id, task_id=task_id, tool_call_id=call_id, source_mode=SourceMode.WEB),
+        {"results": [{"url": "https://example.com", "content": "different response"}]},
+    )
+    call.result["retrieval_results"][0]["metadata"]["extra"].update(changed)
+    result.metadata.extra.update(changed)
+    with pytest.raises(AppError) as conflict:
+        await runtime._commit_coreact_step(context, Driver(), BudgetManager(BudgetLimits()), owner="r29-artifact-test")
+    assert conflict.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    async with rig.db.sessions() as session:
+        artifacts = list(await session.scalars(select(ArtifactModel).where(
+            ArtifactModel.run_id == rig.id, ArtifactModel.relative_path.like(f"{rig.id}/tavily/%"),
+        )))
+        l1_after_conflict = await session.get(ToolCallModel, call_id)
+    assert len(artifacts) == 1
+    assert json.loads(l1_after_conflict.result_json)["retrieval_results"][0]["metadata"]["extra"]["artifact_id"] == legacy_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered,write_file,accept", [
+    (False, True, False), (True, False, False),
+])
+async def test_l1_recovery_requires_registered_readable_artifact_without_writes(rig, tmp_path, registered, write_file, accept):
+    from types import SimpleNamespace
+    from deepresearch_agent.harness.runtime_persistence import RuntimePersistMixin
+
+    runtime = rig.runtime()
+    context = await runtime._load_context(rig.id)
+    context.plan_version = 1
+    task = TaskNode(task_id="tg1_recovery_artifact", task_type="web_search", source_mode="web", description="query", parameters={"query": "query"})
+    call_id = f"call-{rig.id}-{task.task_id}-a1"
+    raw = b"registered historical raw response"
+    digest = hashlib.sha256(raw).hexdigest()
+    path = f"{rig.id}/tavily/{call_id}/{digest[:16]}.json"
+    canonical_id = "art_" + hashlib.sha256(f"{path}:{digest}".encode()).hexdigest()[:32]
+    if write_file:
+        runtime.artifact_store.write_immutable_bytes(path, raw, sha256=digest, content_proof_version="tavily_v1")
+    result = {
+        "provider": "tavily_search", "retrieval_results": [{
+            "granularity": "DO", "evidence": "summary", "source": "tavily_search", "source_mode": "web", "score": 0.9,
+            "metadata": {"source_id": "https://example.com/", "source_type": "webpage", "content_hash": hashlib.sha256(b"summary").hexdigest(),
+                         "extra": {"artifact_id": canonical_id, "artifact_path": path, "artifact_sha256": digest, "content_proof_version": "tavily_v1"}},
+        }],
+    }
+    now = utc_now_iso()
+    async with rig.db.transaction() as session:
+        session.add(PlanModel(plan_id="plan_recovery_artifact", run_id=rig.id, version=1, status="executing", plan_json="{}", created_at=now, updated_at=now))
+        session.add(TaskModel(task_id=task.task_id, run_id=rig.id, plan_id="plan_recovery_artifact", task_type="web_search", source_mode="web", status="running", task_json=json_text(task.model_dump(mode="json")), created_at=now, updated_at=now))
+        session.add(ToolCallModel(tool_call_id=call_id, run_id=rig.id, task_id=task.task_id, tool_name="web_search", source_mode="web", status="completed", args_json=json_text({"query": "query"}), result_json=json_text(result), created_at=now, completed_at=now))
+        if registered:
+            session.add(ArtifactModel(artifact_id=canonical_id, run_id=rig.id, relative_path=path, mime_type="application/json", size_bytes=len(raw), sha256=digest, created_at=now))
+
+    pending = PendingAction(task=task.model_dump(mode="json"), rubric=build_task_rubric(task.task_id, description="query", source_mode="web", min_evidence=0).model_dump(mode="json"), attempt=1, plan_generation=1,
+                            verifier_policy={"mode": "deterministic", "verifier_version": "coreact_verifier_v1", "semantic_allowed": False, "semantic_required": False, "rubric_semantic_check": False})
+    driver = SimpleNamespace(coreact_loop=CoreActLoopState(pending_batch=[pending]), state=None)
+    if accept:
+        await RuntimePersistMixin._recover_partial_attempts(runtime, context, driver)
+        assert driver._recovered_attempts[pending.attempt_key].tool_calls[0].tool_call_id == call_id
+    else:
+        with pytest.raises(AppError) as exc:
+            await RuntimePersistMixin._recover_partial_attempts(runtime, context, driver)
+        assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+        assert not driver._recovered_attempts if hasattr(driver, "_recovered_attempts") else True
+    async with rig.db.sessions() as session:
+        assert (await session.get(ArtifactModel, canonical_id) is not None) is registered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_id", [False, True], ids=["canonical", "historical-id"])
+@pytest.mark.parametrize(
+    "failure_point", ["none", "checkpoint", "broadcast"], ids=["commit", "flush-failure", "post-commit-broadcast-failure"],
+)
+async def test_real_runtime_batch_tail_replay_keeps_artifact_references(
+    rig, tmp_path, monkeypatch, legacy_id, failure_point,
+):
+    from deepresearch_agent.agents.multi_agent.executor.retrieval_executor import RetrievalExecutor
+    from deepresearch_agent.persistence.repositories.trajectory import ArtifactRepository
+    from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+    runtime = rig.runtime()
+    phases = []
+
+    class OfflineTavilyClient:
+        def search(self, **kwargs):
+            phases.append("provider")
+            return {"results": [{
+                "url": "https://example.com/source?utm_source=offline",
+                "title": "检索增强研究",
+                "raw_content": "检索增强生成是一种结合检索与生成的技术路线。",
+                "score": 0.9,
+            }]}
+
+    provider = TavilyProvider(
+        api_key="offline-placeholder", client=OfflineTavilyClient(),
+        artifact_store=runtime.artifact_store, cache_dir=tmp_path / "offline-cache",
+    )
+    worker = RetrievalExecutor(provider=provider)
+
+    def execute(state, task, *, progress_callback=None):
+        outcome = worker.execute_task(task, state, state.plan.to_execution_signal())
+        return outcome.success, outcome.error, outcome.record
+
+    monkeypatch.setattr(rig.orchestrator, "execute_action", execute)
+    record_artifact = ArtifactRepository.record_immutable_in_transaction
+
+    async def preserve_historical_id(session, artifact, *, run_id):
+        existing = await session.scalar(select(ArtifactModel).where(ArtifactModel.relative_path == artifact.relative_path))
+        if existing is None:
+            phases.append("register")
+            if legacy_id:
+                session.add(ArtifactModel(
+                    artifact_id="art_probe_legacy", run_id=run_id, relative_path=artifact.relative_path,
+                    mime_type=artifact.mime_type, size_bytes=artifact.size_bytes, sha256=artifact.sha256,
+                    created_at=utc_now_iso(),
+                ))
+                await session.flush()
+        return await record_artifact(session, artifact, run_id=run_id)
+
+    monkeypatch.setattr(ArtifactRepository, "record_immutable_in_transaction", staticmethod(preserve_historical_id))
+    commit_calls = []
+    commit = runtime._commit_coreact_step
+    captured = {}
+    seeded_legacy = False
+    checkpoint_faulted = False
+    if failure_point == "checkpoint":
+        original_save = CheckpointRepository.save_in_transaction
+
+        async def fail_after_action_checkpoint(session, run_id, stage, state):
+            nonlocal checkpoint_faulted
+            checkpoint = await original_save(session, run_id, stage, state)
+            coreact = (state.get("workflow_state") or {}).get("coreact") or {}
+            if stage == "executing" and coreact.get("committed_action_attempts") and not checkpoint_faulted:
+                checkpoint_faulted = True
+                raise RuntimeError("injected Runtime action checkpoint failure")
+            return checkpoint
+
+        monkeypatch.setattr(CheckpointRepository, "save_in_transaction", staticmethod(fail_after_action_checkpoint))
+    if failure_point == "broadcast":
+        original_broadcast = runtime.events.broadcast_committed
+
+        async def fail_after_action_commit(event):
+            nonlocal checkpoint_faulted
+            if event.event_type == "tool.completed" and not checkpoint_faulted:
+                checkpoint_faulted = True
+                raise RuntimeError("injected post-commit broadcast failure")
+            await original_broadcast(event)
+
+        monkeypatch.setattr(runtime.events, "broadcast_committed", fail_after_action_commit)
+
+    async def track_commit(*args, **kwargs):
+        nonlocal seeded_legacy
+        commit_calls.append("commit")
+        context, driver = args[:2]
+        captured["driver_obj"] = driver
+        captured["context_obj"] = context
+        records = driver.execution_records()
+        if failure_point != "none" and legacy_id and records and not seeded_legacy:
+            extra = records[0].tool_calls[0].result["retrieval_results"][0]["metadata"]["extra"]
+            async with rig.db.transaction() as session:
+                session.add(ArtifactModel(
+                    artifact_id="art_probe_legacy", run_id=rig.id, relative_path=extra["artifact_path"],
+                    mime_type="application/json", size_bytes=int(extra["artifact_size_bytes"]),
+                    sha256=extra["artifact_sha256"], created_at=utc_now_iso(),
+                ))
+            seeded_legacy = True
+        try:
+            return await commit(*args, **kwargs)
+        except RuntimeError as exc:
+            expected_error = {
+                "checkpoint": "injected Runtime action checkpoint failure",
+                "broadcast": "injected post-commit broadcast failure",
+            }.get(failure_point)
+            if expected_error is None or str(exc) != expected_error:
+                raise
+            captured["fault"] = str(exc)
+            raise
+
+    monkeypatch.setattr(runtime, "_commit_coreact_step", track_commit)
+    final = await runtime.execute_run(rig.id)
+
+    if failure_point != "none":
+        assert final.status is RunStatus.FAILED
+        assert checkpoint_faulted and captured.get("fault") and seeded_legacy is legacy_id
+        captured["driver"] = captured["driver_obj"].snapshot()
+        captured["context"] = captured["context_obj"].model_dump(mode="json")
+        checkpoint = await runtime.checkpoints.repository.latest(rig.id)
+        durable_state = json.loads(checkpoint.state_json)
+        durable_loop = durable_state["workflow_state"]["coreact"]
+        live_loop = captured["driver"]["coreact"]
+        for field in (
+            "committed_action_attempts", "committed_action_ids", "pending_batch",
+            "pending_action", "attempt_settlements",
+        ):
+            assert live_loop[field] == durable_loop[field], field
+        async with rig.db.sessions() as session:
+            calls = list(await session.scalars(select(ToolCallModel).where(ToolCallModel.run_id == rig.id)))
+            evidence_rows = list(await session.scalars(select(EvidenceModel).where(EvidenceModel.run_id == rig.id)))
+            artifacts = list(await session.scalars(select(ArtifactModel).where(ArtifactModel.run_id == rig.id)))
+        if failure_point == "checkpoint":
+            assert len(live_loop["pending_batch"]) == 1
+            assert live_loop["committed_action_attempts"] == []
+            assert captured["context"]["workflow_state"]["coreact"]["pending_batch"] == live_loop["pending_batch"]
+            assert calls == [] and evidence_rows == []
+            assert [item.artifact_id for item in artifacts] == (["art_probe_legacy"] if legacy_id else [])
+        else:
+            assert live_loop["pending_batch"] == []
+            assert len(live_loop["committed_action_attempts"]) == 1
+            assert len(calls) == len(evidence_rows) == len(artifacts) == 1
+            assert calls[0].status == "completed"
+            expected_committed_id = "art_probe_legacy" if legacy_id else (
+                "art_" + hashlib.sha256(
+                    f"{artifacts[0].relative_path}:{artifacts[0].sha256}".encode()
+                ).hexdigest()[:32]
+            )
+            assert artifacts[0].artifact_id == expected_committed_id
+            assert evidence_rows[0].artifact_id == expected_committed_id
+            assert json.loads(calls[0].result_json)["retrieval_results"][0]["metadata"]["extra"]["artifact_id"] == expected_committed_id
+        expected_artifact_id = "art_probe_legacy" if legacy_id else (
+            artifacts[0].artifact_id if failure_point == "broadcast" else None
+        )
+        failed_record = captured["driver"]["state"]["execution_records"][0]
+        failed_call = failed_record["tool_calls"][0]
+        extra = failed_call["result"]["retrieval_results"][0]["metadata"]["extra"]
+        default_id = "art_" + hashlib.sha256(
+            f"{extra['artifact_path']}:{extra['artifact_sha256']}".encode()
+        ).hexdigest()[:32]
+        assert extra["artifact_id"] == (expected_artifact_id if failure_point == "broadcast" else default_id)
+        assert TavilyProvider.has_current_artifact_proof(
+            artifact_store=runtime.artifact_store, run_id=rig.id, tool_call_id=failed_call["tool_call_id"],
+            relative_path=extra["artifact_path"], sha256=extra["artifact_sha256"], artifact_id=default_id,
+        ) is (failure_point == "checkpoint")
+        return
+
+    async with rig.db.sessions() as session:
+        artifacts = list(await session.scalars(select(ArtifactModel).where(
+            ArtifactModel.run_id == rig.id, ArtifactModel.relative_path.like(f"{rig.id}/tavily/%"),
+        )))
+        tool_calls = list(await session.scalars(select(ToolCallModel).where(ToolCallModel.run_id == rig.id)))
+        evidence_rows = list(await session.scalars(select(EvidenceModel).where(EvidenceModel.run_id == rig.id)))
+    checkpoint = await runtime.checkpoints.repository.latest(rig.id)
+    failed_row = await rig.runs.get(rig.id)
+    assert final.status is RunStatus.COMPLETED, (failed_row.error_code, failed_row.error_message, phases, rig.counts)
+    assert "provider" in phases and "register" in phases
+    assert len(commit_calls) >= 2
+    assert artifacts and tool_calls and evidence_rows
+    expected_artifact_id = "art_probe_legacy" if legacy_id else artifacts[0].artifact_id
+    assert all(item.artifact_id == expected_artifact_id for item in artifacts)
+    assert all(item.status == "completed" for item in tool_calls)
+    assert all(
+        json.loads(item.result_json)["retrieval_results"][0]["metadata"]["extra"]["artifact_id"] == expected_artifact_id
+        for item in tool_calls
+    )
+    assert all(item.artifact_id == expected_artifact_id for item in evidence_rows)
+    def artifact_refs(value, location=()):
+        if isinstance(value, dict):
+            if "artifact_path" in value:
+                yield location, (value["artifact_path"], value["artifact_sha256"], value["artifact_id"])
+            for key, child in value.items():
+                yield from artifact_refs(child, (*location, key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from artifact_refs(child, (*location, index))
+
+    checkpoint_state = json.loads(checkpoint.state_json)["workflow_state"]["state"]
+    refs = dict(artifact_refs(checkpoint_state))
+    for prefix in (
+        ("execution_records", 0, "evidence"),
+        ("execution_records", 0, "tool_calls"),
+        ("execution_context", "retrieval_cache"),
+        ("execution_context", "intermediate_results"),
+        ("execution_context", "evidence_registry", "tracker", "state"),
+        ("execution_context", "evidence_registry", "tracker", "_instance"),
+    ):
+        assert any(location[:len(prefix)] == prefix for location in refs), prefix
+    assert set(refs.values()) == {(artifacts[0].relative_path, artifacts[0].sha256, expected_artifact_id)}, refs
+    if legacy_id:
+        assert artifacts[0].artifact_id != "art_" + hashlib.sha256(
+            f"{artifacts[0].relative_path}:{artifacts[0].sha256}".encode()
+        ).hexdigest()[:32]
+
+
+@pytest.mark.asyncio
+async def test_terminal_l1_replay_cannot_register_an_orphan_artifact(rig, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionMetadata, ExecutionRecord, ToolCall
+    from deepresearch_agent.agents.multi_agent.core.retrieval_result import RetrievalMetadata, RetrievalResult
+    from deepresearch_agent.harness.contracts import SourceMode
+    from deepresearch_agent.retrieval.base import ToolCallContext
+    from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+    runtime = rig.runtime()
+    context = await runtime._load_context(rig.id)
+    context.status = RunStatus.EXECUTING
+    task_id, call_id = "tg1_orphan_l1", "call-r29-orphan-a1"
+    provider = TavilyProvider(api_key="offline-placeholder", client=object(), artifact_store=runtime.artifact_store, cache_dir=tmp_path / "orphan-cache")
+    reference = provider._store_raw(
+        ToolCallContext(run_id=rig.id, task_id=task_id, tool_call_id=call_id, source_mode=SourceMode.WEB),
+        {"results": [{"url": "https://example.com/", "content": "orphan"}]},
+    )
+    result = RetrievalResult(
+        granularity="DO", evidence="orphan", source="tavily_search", source_mode="web", score=0.9,
+        metadata=RetrievalMetadata(
+            source_id="https://example.com/", source_type="webpage", url="https://example.com/",
+            content_hash=hashlib.sha256(b"orphan").hexdigest(), extra={**reference, "content_truncated": False},
+        ),
+    )
+    call_result = {"provider": "tavily_search", "retrieval_results": [result.to_dict()]}
+    call = ToolCall(tool_name="web_search", tool_call_id=call_id, source_mode="web", args={"query": "q"}, result=call_result)
+    record = ExecutionRecord(task_id=task_id, session_id=context.session_id, worker_type="test", inputs={}, tool_calls=[call], evidence=[result], metadata=ExecutionMetadata(worker_type="test", environment={}))
+
+    class Driver:
+        def execution_records(self): return [record]
+        def evidence_results(self): return [(task_id, call_id, "tavily_search", result)]
+        def snapshot(self): return {"coreact": {}}
+        def plan_record(self): return None
+
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    async with rig.db.transaction() as session:
+        await session.execute(update(RunModel).where(RunModel.run_id == rig.id).values(
+            status="executing", current_stage="executing", lease_owner="orphan-replay", lease_expires_at=expires,
+        ))
+        session.add(PlanModel(plan_id="plan_orphan_l1", run_id=rig.id, version=1, status="executing", plan_json="{}", created_at=utc_now_iso(), updated_at=utc_now_iso()))
+        session.add(TaskModel(task_id=task_id, run_id=rig.id, plan_id="plan_orphan_l1", task_type="web_search", source_mode="web", status="completed", task_json="{}", created_at=utc_now_iso(), updated_at=utc_now_iso()))
+        session.add(ToolCallModel(
+            tool_call_id=call_id, run_id=rig.id, task_id=task_id, tool_name="web_search", source_mode="web",
+            status="completed", args_json=json_text(call.args), result_json=json_text(call_result),
+            created_at=utc_now_iso(), completed_at=utc_now_iso(),
+        ))
+    with pytest.raises(AppError) as exc:
+        await runtime._commit_coreact_step(context, Driver(), BudgetManager(BudgetLimits()), owner="orphan-replay")
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    assert exc.value.message == "终态 L1 引用的 Artifact 未登记或不一致"
+    call.result["retrieval_results"][0]["metadata"]["extra"] = {}
+    with pytest.raises(AppError) as missing_ref:
+        await runtime._commit_coreact_step(context, Driver(), BudgetManager(BudgetLimits()), owner="orphan-replay")
+    assert missing_ref.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    async with rig.db.sessions() as session:
+        assert await session.scalar(select(ArtifactModel).where(ArtifactModel.relative_path == reference["artifact_path"])) is None
+        assert await session.get(ToolCallModel, call_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_initial_artifact_registration_rejects_metadata_without_provider_capability(rig, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from deepresearch_agent.agents.multi_agent.core.execution_record import ExecutionMetadata, ExecutionRecord, ToolCall
+    from deepresearch_agent.agents.multi_agent.core.retrieval_result import RetrievalMetadata, RetrievalResult
+
+    runtime = rig.runtime()
+    context = await runtime._load_context(rig.id)
+    context.status = RunStatus.EXECUTING
+    task_id, call_id = "tg1_untrusted_art", "call-r29-untrusted-a1"
+    raw = json.dumps({"results": [{"url": "https://example.com/", "content": "untrusted"}]}, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    path = f"{rig.id}/tavily/{call_id}/{digest[:16]}.json"
+    stored = runtime.artifact_store.write_immutable_bytes(path, raw, sha256=digest, content_proof_version="tavily_v1")
+    extra = {"artifact_id": stored.artifact_id, "artifact_path": path, "artifact_sha256": digest, "content_proof_version": "tavily_v1"}
+    result = RetrievalResult(
+        granularity="DO", evidence="untrusted", source="tavily_search", source_mode="web", score=0.9,
+        metadata=RetrievalMetadata(source_id="https://example.com/", source_type="webpage", url="https://example.com/", extra=extra),
+    )
+    call = ToolCall(tool_name="web_search", tool_call_id=call_id, source_mode="web", args={"query": "q"},
+                    result={"provider": "tavily_search", "retrieval_results": [result.to_dict()]})
+    record = ExecutionRecord(task_id=task_id, session_id=context.session_id, worker_type="test", inputs={}, tool_calls=[call], evidence=[result], metadata=ExecutionMetadata(worker_type="test", environment={}))
+
+    class Driver:
+        def execution_records(self): return [record]
+        def evidence_results(self): return [(task_id, call_id, "tavily_search", result)]
+        def snapshot(self): return {"coreact": {}}
+        def plan_record(self): return None
+
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    async with rig.db.transaction() as session:
+        await session.execute(update(RunModel).where(RunModel.run_id == rig.id).values(status="executing", current_stage="executing", lease_owner="untrusted-artifact", lease_expires_at=expires))
+        session.add(PlanModel(plan_id="plan_untrusted_art", run_id=rig.id, version=1, status="executing", plan_json="{}", created_at=utc_now_iso(), updated_at=utc_now_iso()))
+        session.add(TaskModel(task_id=task_id, run_id=rig.id, plan_id="plan_untrusted_art", task_type="web_search", source_mode="web", status="running", task_json="{}", created_at=utc_now_iso(), updated_at=utc_now_iso()))
+    with pytest.raises(AppError) as exc:
+        await runtime._commit_coreact_step(context, Driver(), BudgetManager(BudgetLimits()), owner="untrusted-artifact")
+    assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED
+    async with rig.db.sessions() as session:
+        assert await session.scalar(select(ArtifactModel).where(ArtifactModel.relative_path == path)) is None
+        assert await session.get(ToolCallModel, call_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["same-url-two-bodies", "tampered-prefix", "non-json", "missing-artifact"])
+async def test_l1_recovery_reconstructs_trusted_raw_evidence_exactly(rig, tmp_path, case):
+    from types import SimpleNamespace
+    from deepresearch_agent.harness.runtime_persistence import RuntimePersistMixin
+    from deepresearch_agent.persistence.repositories.trajectory import compact_task_id
+    from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+    runtime = rig.runtime()
+    context = await runtime._load_context(rig.id)
+    context.plan_version = 1
+    task_id = compact_task_id(rig.id, 1, 27)
+    call_id = f"call-{rig.id}-{task_id}-a1"
+    raw = {"results": [
+        {"url": "https://example.com/same", "title": "A", "raw_content": "a" * 12010, "score": 0.9},
+        {"url": "https://example.com/same", "title": "B", "raw_content": "b" * 12020, "score": 0.8},
+    ]}
+    raw_content = json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    provider = TavilyProvider(api_key="offline-placeholder", client=object(), artifact_store=runtime.artifact_store, cache_dir=tmp_path / "recovery-cache")
+    if case == "non-json":
+        raw_content = b"not-json"
+    digest = hashlib.sha256(raw_content).hexdigest()
+    path = f"{rig.id}/tavily/{call_id}/{digest[:16]}.json"
+    artifact_id = "art_" + hashlib.sha256(f"{path}:{digest}".encode()).hexdigest()[:32]
+    if case == "missing-artifact":
+        results = provider._map_results(raw, artifact=None, query="q")
+    else:
+        runtime.artifact_store.write_immutable_bytes(path, raw_content, sha256=digest, content_proof_version="tavily_v1")
+        reference = {
+            "artifact_id": artifact_id, "artifact_path": path, "artifact_sha256": digest,
+            "content_proof_version": "tavily_v1", "artifact_size_bytes": str(len(raw_content)),
+        }
+        results = provider._map_results(raw, artifact=reference, query="q")
+    if case == "tampered-prefix":
+        results[0].evidence = "z" * 12000
+
+    entries = [result.to_dict() for result in results]
+    result_json = {"provider": "tavily_search", "source_mode": "web", "retrieval_results": entries}
+    now = utc_now_iso()
+    async with rig.db.transaction() as session:
+        session.add(PlanModel(plan_id="plan_raw_proof", run_id=rig.id, version=1, status="executing", plan_json="{}", created_at=now, updated_at=now))
+        session.add(TaskModel(task_id=task_id, run_id=rig.id, plan_id="plan_raw_proof", task_type="web_search", source_mode="web", status="running", task_json=json_text({"task_id": task_id, "task_type": "web_search", "source_mode": "web", "description": "q", "parameters": {"query": "q"}}), created_at=now, updated_at=now))
+        session.add(ToolCallModel(
+            tool_call_id=call_id, run_id=rig.id, task_id=task_id, tool_name="web_search", source_mode="web",
+            status="completed", args_json=json_text({"query": "q"}), result_json=json_text(result_json),
+            created_at=now, completed_at=now,
+        ))
+        if case != "missing-artifact":
+            session.add(ArtifactModel(
+                artifact_id=artifact_id, run_id=rig.id, relative_path=path, mime_type="application/json",
+                size_bytes=len(raw_content), sha256=digest, created_at=now,
+            ))
+
+    task = TaskNode(task_id=task_id, task_type="web_search", source_mode="web", description="q", parameters={"query": "q"})
+    pending = PendingAction(
+        task=task.model_dump(mode="json"),
+        rubric=build_task_rubric(task_id, description="q", source_mode="web", min_evidence=0).model_dump(mode="json"),
+        attempt=1, plan_generation=1,
+        verifier_policy={"mode": "deterministic", "verifier_version": "coreact_verifier_v1", "semantic_allowed": False, "semantic_required": False, "rubric_semantic_check": False},
+    )
+    driver = SimpleNamespace(coreact_loop=CoreActLoopState(pending_batch=[pending]), state=None)
+    if case == "same-url-two-bodies":
+        await RuntimePersistMixin._recover_partial_attempts(runtime, context, driver)
+        recovered = driver._recovered_attempts[pending.attempt_key]
+        assert len(recovered.evidence) == 2
+        assert {item.metadata.content_hash for item in recovered.evidence} == {
+            hashlib.sha256(("a" * 12010).encode()).hexdigest(),
+            hashlib.sha256(("b" * 12020).encode()).hexdigest(),
+        }
+        assert all(len(item.evidence) == 12000 for item in recovered.evidence)
+    else:
+        with pytest.raises(AppError) as exc:
+            await RuntimePersistMixin._recover_partial_attempts(runtime, context, driver)
+        assert exc.value.code is ErrorCode.ARTIFACT_INTEGRITY_FAILED

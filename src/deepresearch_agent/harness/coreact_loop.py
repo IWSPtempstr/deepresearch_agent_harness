@@ -469,6 +469,7 @@ class CoreActLoopMixin:
                 f"action_{item.task.get('task_id', '')}": item.model_copy(deep=True)
                 for item in self.coreact_loop.pending_batch
             }
+            prior_attempt_settlements: dict[str, tuple[bool, dict[str, Any] | None]] = {}
             if self.step_commit is not None and (not resumed_only or self.context.workflow_state.get("replan_state")):
                 plan_for_intent = self.state.plan
                 if isinstance(plan_for_intent, PlanSpec):
@@ -482,6 +483,12 @@ class CoreActLoopMixin:
                 使用 action_commit 钩子（只持久化）；step 事件保持在批次边界。
                 """
                 key = attempt_key(action.action_id, action.attempt)
+                prior_cursor = {
+                    field: copy.deepcopy(getattr(self.coreact_loop, field))
+                    for field in (
+                        "committed_action_attempts", "committed_action_ids", "pending_batch", "pending_action",
+                    )
+                }
                 if key not in self.coreact_loop.committed_action_attempts:
                     self.coreact_loop.committed_action_attempts.append(key)
                 if action.action_id not in self.coreact_loop.committed_action_ids:
@@ -499,7 +506,19 @@ class CoreActLoopMixin:
                 # 边界（step_commit 由批次收尾调用）。缺省（离线工具）只动内存游标。
                 commit_hook = getattr(self, "action_commit", None)
                 if commit_hook is not None:
-                    await commit_hook(self)
+                    self._action_commit_durable = False
+                    try:
+                        await commit_hook(self)
+                    except BaseException:
+                        if not getattr(self, "_action_commit_durable", False):
+                            for field, value in prior_cursor.items():
+                                setattr(self.coreact_loop, field, value)
+                            existed, settlement = prior_attempt_settlements.get(key, (False, None))
+                            if existed:
+                                self.coreact_loop.attempt_settlements[key] = settlement
+                            else:
+                                self.coreact_loop.attempt_settlements.pop(key, None)
+                        raise
 
             def record_action(action: BatchAction, attempt_outcome) -> None:
                 """T-404/T-405：验证元数据在提交前写入记录（崩溃恢复后 committed
@@ -509,7 +528,13 @@ class CoreActLoopMixin:
                     return
                 record = attempt_outcome.record
                 verdict = attempt_outcome.verdict
-                self.coreact_loop.attempt_settlements[attempt_key(action.action_id, action.attempt)] = {
+                key = attempt_key(action.action_id, action.attempt)
+                if key not in prior_attempt_settlements:
+                    prior_attempt_settlements[key] = (
+                        key in self.coreact_loop.attempt_settlements,
+                        copy.deepcopy(self.coreact_loop.attempt_settlements.get(key)),
+                    )
+                self.coreact_loop.attempt_settlements[key] = {
                     "run_id": self.context.run_id,
                     "action_id": action.action_id,
                     "attempt": action.attempt,

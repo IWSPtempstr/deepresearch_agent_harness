@@ -271,6 +271,33 @@ class ArtifactRepository:
                 model.sha256 = artifact.sha256
             return model
 
+    @staticmethod
+    async def record_immutable_in_transaction(session, artifact: StoredArtifact, *, run_id: str) -> ArtifactModel:
+        validate_persistent_id(run_id, field="run_id")
+        expected_id = "art_" + hashlib.sha256(
+            f"{artifact.relative_path}:{artifact.sha256.lower()}".encode("utf-8")
+        ).hexdigest()[:32]
+        if (len(artifact.sha256) != 64 or any(char not in "0123456789abcdef" for char in artifact.sha256.lower())
+                or artifact.artifact_id != expected_id
+                or not artifact.relative_path.startswith(f"{run_id}/tavily/")
+                or artifact.size_bytes < 0):
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "不可变 Artifact 描述无效")
+        existing = (await session.execute(
+            select(ArtifactModel).where(ArtifactModel.relative_path == artifact.relative_path)
+        )).scalar_one_or_none()
+        if existing is not None:
+            if existing.run_id != run_id or existing.sha256 != artifact.sha256 or existing.size_bytes != artifact.size_bytes:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 路径已绑定到其他运行或内容")
+            return existing
+        model = ArtifactModel(
+            artifact_id=artifact.artifact_id, run_id=run_id, relative_path=artifact.relative_path,
+            mime_type=artifact.mime_type, size_bytes=artifact.size_bytes, sha256=artifact.sha256,
+            created_at=utc_now_iso(),
+        )
+        session.add(model)
+        await session.flush()
+        return model
+
     async def get_report(self, run_id: str) -> Optional[ArtifactModel]:
         async with self.database.sessions() as session:
             result = await session.execute(

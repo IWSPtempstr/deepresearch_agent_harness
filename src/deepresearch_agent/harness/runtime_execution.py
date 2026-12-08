@@ -177,7 +177,7 @@ class RuntimeExecutionMixin(RuntimeStepHooksMixin):
                 if not coreact_recovery:
                     await self._persist_plan(context, driver)
             if recovery_target in {RunStatus.REPORTING, RunStatus.VERIFYING}:
-                await self._persist_execution(context, driver, budget)
+                await self._persist_execution(context, driver, budget, allow_artifact_registration=False)
                 context.budget_usage = budget.usage
             elif coreact_recovery:
                 # CoreAct commits L1/L2/cursor/checkpoint atomically. Validate any

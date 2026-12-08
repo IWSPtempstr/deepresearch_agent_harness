@@ -11,7 +11,7 @@ from sqlalchemy import select
 from deepresearch_agent.harness.budgets import BudgetManager
 from deepresearch_agent.harness.run_context import RunContext
 from deepresearch_agent.context.artifact_edit import ArtifactEditContextBuilder
-from deepresearch_agent.persistence.models import EvidenceModel, PlanModel, RunEventModel, TaskModel, ToolCallModel
+from deepresearch_agent.persistence.models import ArtifactModel, EvidenceModel, PlanModel, RunEventModel, TaskModel, ToolCallModel
 from deepresearch_agent.persistence.repositories import CheckpointRepository, EventRepository, EvidenceRepository
 from deepresearch_agent.persistence.repositories.utils import json_text, utc_now_iso
 
@@ -119,29 +119,294 @@ class RuntimePersistMixin:
         takeover resumes at the next action instead of replaying the batch.
         """
         events = []
-        async with self.runs.database.transaction() as session:
-            run = (await self.runs.fence(session, context.run_id, owner, context.status.value)
-                   if owner else None)
-            await self._persist_plan(context, driver, session=session)
-            await session.flush()
-            await self._persist_execution_in_transaction(session, context, driver, budget, events)
-            context.budget_usage = budget.usage
-            context.workflow_state = driver.snapshot()
-            if run is not None:
-                run.usage_json = json_text(budget.snapshot())
-            checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, "executing", context.model_dump(mode="json"))
-            if step_event is not None:
-                events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
-                    run_id=context.run_id, event_type="coreact.step_committed", stage="executing", payload=step_event,
-                )))
+        artifact_proof_claims: list[tuple[str, str, str, str, str]] = []
+        artifact_id_changes: list[tuple[dict[str, Any], str]] = []
+        evidence_state_changes = []
+        prior_usage = budget.usage.model_dump()
+        try:
+            async with self.runs.database.transaction() as session:
+                run = (await self.runs.fence(session, context.run_id, owner, context.status.value)
+                       if owner else None)
+                await self._persist_plan(context, driver, session=session)
+                await session.flush()
+                await self._persist_execution_in_transaction(
+                    session, context, driver, budget, events,
+                    artifact_proof_claims=artifact_proof_claims, artifact_id_changes=artifact_id_changes,
+                    evidence_state_changes=evidence_state_changes,
+                )
+                workflow_state = driver.snapshot()
+                if run is not None:
+                    run.usage_json = json_text(budget.snapshot())
+                checkpoint_state = context.model_dump(mode="json")
+                checkpoint_state.update(workflow_state=workflow_state, budget_usage=budget.usage.model_dump(mode="json"))
+                checkpoint = await CheckpointRepository.save_in_transaction(
+                    session, context.run_id, "executing", checkpoint_state,
+                )
+                if step_event is not None:
+                    events.append(await EventRepository.append_in_transaction(session, RunEventCreate(
+                        run_id=context.run_id, event_type="coreact.step_committed", stage="executing", payload=step_event,
+                    )))
+        except BaseException:
+            self._rollback_execution_memory(
+                budget, prior_usage, artifact_id_changes, evidence_state_changes, artifact_proof_claims,
+            )
+            raise
+        driver._action_commit_durable = True
+        context.budget_usage = budget.usage
+        context.workflow_state = workflow_state
         context.checkpoint_version = checkpoint.version
         for event in events:
             await self.events.broadcast_committed(event)
 
-    async def _persist_execution_in_transaction(self, session, context, driver, budget, events):
+    @staticmethod
+    def _artifact_references(result: Any) -> dict[str, tuple[str, str, str]]:
+        from deepresearch_agent.harness.errors import AppError, ErrorCode
+
+        if not isinstance(result, dict):
+            return {}
+        references = {}
+        for entry in result.get("retrieval_results", []) or []:
+            if not isinstance(entry, dict):
+                continue
+            metadata = entry.get("metadata") or {}
+            extra = metadata.get("extra") or {} if isinstance(metadata, dict) else {}
+            if not isinstance(extra, dict):
+                continue
+            if not any(key in extra for key in ("artifact_path", "artifact_sha256", "content_proof_version", "artifact_id")):
+                continue
+            path = extra.get("artifact_path")
+            digest = extra.get("artifact_sha256")
+            artifact_id = extra.get("artifact_id")
+            version = extra.get("content_proof_version")
+            if not all(isinstance(value, str) and value for value in (path, digest, artifact_id, version)):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily Artifact 证明字段不完整")
+            prior = references.get(path)
+            reference = (digest, artifact_id, version)
+            if prior is not None and prior != reference:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "单次工具结果的 Artifact 路径存在冲突")
+            references[path] = reference
+        return references
+
+    def _rollback_execution_memory(
+        self, budget, prior_usage, artifact_id_changes, evidence_state_changes, artifact_proof_claims,
+    ):
+        from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+        for result, result_id, content_hash, extra in reversed(evidence_state_changes):
+            result.result_id = result_id
+            result.metadata.content_hash = content_hash
+            result.metadata.extra.clear()
+            result.metadata.extra.update(extra)
+        for extra, previous_id in reversed(artifact_id_changes):
+            extra["artifact_id"] = previous_id
+        for field, value in prior_usage.items():
+            setattr(budget.usage, field, value)
+        for proof_run, proof_call, proof_path, proof_digest, proof_id in artifact_proof_claims:
+            TavilyProvider.restore_artifact_proof(
+                artifact_store=self.artifact_store, run_id=proof_run, tool_call_id=proof_call,
+                relative_path=proof_path, sha256=proof_digest, artifact_id=proof_id,
+            )
+
+    async def _register_call_artifacts(
+        self, session, run_id: str, driver, record, call, existing, *, allow_registration: bool,
+        artifact_proof_claims: list[tuple[str, str, str, str, str]],
+        artifact_id_changes: list[tuple[dict[str, Any], str]],
+    ) -> None:
+        references = self._artifact_references(call.result)
+        from deepresearch_agent.harness.errors import AppError, ErrorCode
+        from deepresearch_agent.persistence.artifact_store import StoredArtifact
+        from deepresearch_agent.persistence.repositories.trajectory import ArtifactRepository
+
+        result = call.result if isinstance(call.result, dict) else {}
+        result_entries = result.get("retrieval_results", [])
+        terminal = existing is not None and existing.status in {"completed", "failed"}
+        previous_references = {}
+        if terminal:
+            try:
+                previous = json.loads(existing.result_json) if existing.result_json else None
+            except (TypeError, ValueError) as exc:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "既有终态工具结果无法核验") from exc
+            previous_references = self._artifact_references(previous)
+            if set(previous_references) != set(references) or any(
+                previous_references[path][0] != reference[0]
+                or previous_references[path][2] != reference[2]
+                for path, reference in references.items()
+            ):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "终态工具调用的 Artifact 结果不可重绑")
+
+        provider_is_tavily = result.get("provider") in {"tavily", "tavily_search"}
+        if not references:
+            if provider_is_tavily and any(
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("evidence"), str)
+                or len(entry["evidence"]) >= 12000
+                or bool(((entry.get("metadata") or {}).get("extra") or {}).get("content_truncated"))
+                for entry in result_entries or []
+            ):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "截断的 Tavily 证据缺少原始 Artifact 证明")
+            return
+        if (call.tool_name != "web_search" or call.source_mode != "web" or not provider_is_tavily
+                or not isinstance(result.get("retrieval_results"), list) or not result_entries
+                or len(references) != 1):
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily Artifact 调用来源或结果形状无效")
+        if self.artifact_store is None:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 文件存储未配置")
+        if self.artifact_repository is None:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 注册依赖未配置")
+
+        expected_prefix = f"{run_id}/tavily/{call.tool_call_id}/"
+        path, (digest, proposed_id, version) = next(iter(references.items()))
+        expected_path = f"{expected_prefix}{digest[:16]}.json"
+        if version != "tavily_v1" or path != expected_path:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily Artifact 来源或路径不匹配")
+        content = self.artifact_store.read_strict(path, digest)
+        self._verify_tavily_raw_evidence(result, result_entries, content)
+        if record.evidence:
+            self._verify_tavily_raw_evidence(result, [item.to_dict() for item in record.evidence], content)
+        expected_id = "art_" + hashlib.sha256(f"{path}:{digest}".encode("utf-8")).hexdigest()[:32]
+        if terminal:
+            model = (await session.execute(
+                select(ArtifactModel).where(ArtifactModel.relative_path == path)
+            )).scalar_one_or_none()
+            prior_id = previous_references[path][1]
+            if (model is None or model.run_id != run_id or model.sha256 != digest
+                    or model.size_bytes != len(content) or model.artifact_id != prior_id
+                    or proposed_id not in {expected_id, model.artifact_id}):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "终态 L1 引用的 Artifact 未登记或不一致")
+        else:
+            from deepresearch_agent.retrieval.tavily_provider import TavilyProvider
+
+            registered_model = (await session.execute(
+                select(ArtifactModel).where(ArtifactModel.relative_path == path)
+            )).scalar_one_or_none()
+            if registered_model is not None and (
+                registered_model.run_id != run_id
+                or registered_model.sha256 != digest
+                or registered_model.size_bytes != len(content)
+                or proposed_id not in {expected_id, registered_model.artifact_id}
+            ):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 路径已登记但内容或身份不一致")
+            claimed = (
+                allow_registration
+                and TavilyProvider.consume_current_artifact_proof(
+                    artifact_store=self.artifact_store, run_id=run_id, tool_call_id=call.tool_call_id,
+                    relative_path=path, sha256=digest, artifact_id=expected_id,
+                )
+            )
+            if not claimed:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "首次 Artifact 注册缺少当前 Tavily Provider 凭据")
+            artifact_proof_claims.append((run_id, call.tool_call_id, path, digest, expected_id))
+            artifact = StoredArtifact(expected_id, path, "application/json", len(content), digest, version)
+            model = await ArtifactRepository.record_immutable_in_transaction(session, artifact, run_id=run_id)
+        def canonicalize(extra):
+            if (isinstance(extra, dict) and extra.get("artifact_path") == path
+                    and extra.get("artifact_sha256") == digest and extra.get("content_proof_version") == version
+                    and extra.get("artifact_id") == proposed_id and proposed_id != model.artifact_id):
+                artifact_id_changes.append((extra, proposed_id))
+                extra["artifact_id"] = model.artifact_id
+
+        def canonicalize_result(entry):
+            if isinstance(entry, dict):
+                metadata = entry.get("metadata")
+                canonicalize(metadata.get("extra") if isinstance(metadata, dict) else None)
+            else:
+                canonicalize(entry.metadata.extra)
+
+        for entry in result_entries:
+            metadata = entry.get("metadata")
+            extra = metadata.get("extra") if isinstance(metadata, dict) else None
+            if not isinstance(extra, dict) or extra.get("artifact_path") != path:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 结果缺少统一 Artifact 引用")
+            canonicalize(extra)
+        for evidence in record.evidence:
+            if evidence.metadata.extra.get("artifact_path") != path:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 账本证据缺少统一 Artifact 引用")
+            canonicalize_result(evidence)
+
+        state = getattr(driver, "state", None)
+        execution_context = getattr(state, "execution_context", None)
+        if execution_context is None or proposed_id == model.artifact_id:
+            return
+        for entry in execution_context.retrieval_cache.get(record.task_id, []):
+            canonicalize_result(entry)
+        intermediate = execution_context.intermediate_results.get(record.task_id, {})
+        for entry in (intermediate.get("raw_result") or {}).get("retrieval_results", []):
+            canonicalize_result(entry)
+        tracker = execution_context.evidence_registry.get("tracker", {})
+        for registry in (tracker.get("state"), getattr(tracker.get("_instance"), "registry", None)):
+            if isinstance(registry, dict):
+                for key in ("by_id", "by_key"):
+                    for entry in registry.get(key, {}).values():
+                        if (result := entry.get("result")) is not None:
+                            canonicalize_result(result)
+
+    @staticmethod
+    def _verify_tavily_raw_evidence(result: dict[str, Any], entries: list[dict[str, Any]], raw_content: bytes) -> None:
+        from deepresearch_agent.harness.errors import AppError, ErrorCode
+        from deepresearch_agent.retrieval.web_utils import content_hash, normalize_content, normalize_url
+
+        if result.get("provider") not in {"tavily", "tavily_search"}:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Artifact 证明来源不受信任")
+        try:
+            raw = json.loads(raw_content)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 原始 Artifact 不是有效 JSON") from exc
+        raw_results = raw.get("results") if isinstance(raw, dict) else None
+        if not isinstance(raw_results, list):
+            raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 原始 Artifact 缺少 results 列表")
+
+        bodies: dict[tuple[str, str], set[str]] = {}
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            try:
+                source = normalize_url(str(item.get("url") or ""))
+            except ValueError:
+                continue
+            full = normalize_content(str(item.get("raw_content") or item.get("content") or ""))
+            bodies.setdefault((source, content_hash(full)), set()).add(full)
+
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("source") != "tavily_search" or entry.get("source_mode") != "web":
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据来源形状不匹配")
+            metadata = entry.get("metadata")
+            if not isinstance(metadata, dict):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据缺少元数据")
+            extra = metadata.get("extra")
+            if not isinstance(extra, dict) or extra.get("content_proof_version") != "tavily_v1":
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据缺少受控摘要版本")
+            try:
+                source_id = normalize_url(str(metadata.get("source_id") or ""))
+                source_url = normalize_url(str(metadata.get("url") or ""))
+            except ValueError as exc:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据来源 URL 无效") from exc
+            digest = metadata.get("content_hash")
+            if source_id != source_url or not isinstance(digest, str):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据来源摘要不匹配")
+            candidates = bodies.get((source_id, digest), set())
+            if len(candidates) != 1:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 原始 Artifact 无法唯一匹配证据来源与正文")
+            full = next(iter(candidates))
+            if extra.get("content_truncated") is not (len(full) > 12000):
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据截断标记与原文不一致")
+            if not isinstance(entry.get("evidence"), str) or entry["evidence"] != full[:12000]:
+                raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "Tavily 证据正文与原始 Artifact 前缀不一致")
+
+    async def _persist_execution_in_transaction(
+        self, session, context, driver, budget, events, *, allow_artifact_registration: bool = True,
+        artifact_proof_claims: list[tuple[str, str, str, str, str]] | None = None,
+        artifact_id_changes: list[tuple[dict[str, Any], str]] | None = None,
+        evidence_state_changes: list | None = None,
+    ):
         from deepresearch_agent.harness.errors import AppError, ErrorCode
         from deepresearch_agent.harness.policies import SourcePolicy
 
+        if artifact_proof_claims is None:
+            artifact_proof_claims = []
+        if artifact_id_changes is None:
+            artifact_id_changes = []
+        if evidence_state_changes is None:
+            evidence_state_changes = []
         run_id = context.run_id
         rows = await session.scalars(select(RunEventModel).where(
             RunEventModel.run_id == run_id, RunEventModel.event_type.in_(("task.completed", "task.failed", "tool.completed", "tool.failed")),
@@ -186,6 +451,11 @@ class RuntimePersistMixin:
                 existing = await session.get(ToolCallModel, call.tool_call_id)
                 if existing and (existing.run_id != run_id or existing.task_id != record.task_id):
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "工具调用归属不明确")
+                await self._register_call_artifacts(
+                    session, run_id, driver, record, call, existing,
+                    allow_registration=allow_artifact_registration,
+                    artifact_proof_claims=artifact_proof_claims, artifact_id_changes=artifact_id_changes,
+                )
                 if existing is None:
                     api = SourcePolicy.TOOL_API.get(call.tool_name)
                     budget.consume_tool(tavily=api == "tavily" or (api is None and call.source_mode == "web"), scholar=api == "scholar")
@@ -212,6 +482,9 @@ class RuntimePersistMixin:
                     await append("tool.failed" if call.status == "failed" else "tool.completed", payload)
                     published_calls.add(call.tool_call_id)
         for task_id, tool_call_id, provider, result in driver.evidence_results():
+            evidence_state_changes.append((
+                result, result.result_id, result.metadata.content_hash, dict(result.metadata.extra),
+            ))
             for assigned, data in self.evidence_ledger.assign(run_id=run_id, task_id=task_id, tool_call_id=tool_call_id,
                                                                provider=str(provider), results=[result]):
                 if await session.get(EvidenceModel, data.evidence_id) is None:
@@ -308,10 +581,48 @@ class RuntimePersistMixin:
                 if row.status == "completed" and (not isinstance(result, dict) or not isinstance(entries, list)):
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "旧工具结果缺少可归属的检索记录")
                 evidence = [RetrievalResult.from_dict(entry) for entry in entries or []]
+                references = self._artifact_references(result)
+                is_tavily = isinstance(result, dict) and result.get("provider") in {"tavily", "tavily_search"}
+                truncated_without_artifact = any(
+                    bool((item.metadata.extra or {}).get("content_truncated"))
+                    for item in evidence
+                ) and not references
+                if truncated_without_artifact or (is_tavily and evidence and not references):
+                    raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复的 Tavily 证据缺少已登记原始 Artifact")
+                if references:
+                    if not is_tavily or len(references) != 1:
+                        raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复 Artifact 来源或数量不受支持")
+                    if self.artifact_store is None:
+                        raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复 Artifact 文件存储未配置")
+                    path, (digest, artifact_id, proof_version) = next(iter(references.items()))
+                    expected_path = f"{context.run_id}/tavily/{call_id}/{digest[:16]}.json"
+                    if proof_version != "tavily_v1" or path != expected_path:
+                        raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复 Artifact 来源或路径不匹配")
+                    artifact_row = (await session.execute(select(ArtifactModel).where(
+                        ArtifactModel.relative_path == path,
+                    ))).scalar_one_or_none()
+                    expected_id = "art_" + hashlib.sha256(f"{path}:{digest}".encode("utf-8")).hexdigest()[:32]
+                    if (artifact_row is None or artifact_row.run_id != context.run_id
+                            or artifact_row.sha256 != digest or artifact_row.artifact_id != artifact_id
+                            or (artifact_id != expected_id and not artifact_id.startswith("art_"))):
+                        raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复 Artifact 未注册或登记不一致")
+                    raw_content = self.artifact_store.read_strict(path, digest)
+                    if len(raw_content) != artifact_row.size_bytes:
+                        raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复 Artifact 文件长度与登记不一致")
+                    self._verify_tavily_raw_evidence(result, entries or [], raw_content)
                 assigned = self.evidence_ledger.assign(run_id=context.run_id, task_id=task.task_id, tool_call_id=call_id,
                                                        provider=str((result or {}).get("provider") or task.task_type), results=evidence)
-                if any(entry.evidence_id not in {data.evidence_id for _, data in assigned} for entry in saved):
+                assigned_by_id = {data.evidence_id: data for _, data in assigned}
+                if any(entry.evidence_id not in assigned_by_id for entry in saved):
                     raise AppError(ErrorCode.CONFIGURATION_INVALID, "旧持久证据无法与工具结果对应")
+                if any(
+                    entry.artifact_id != assigned_by_id[entry.evidence_id].artifact_id
+                    or entry.source_id != assigned_by_id[entry.evidence_id].source_id
+                    or entry.content_hash != assigned_by_id[entry.evidence_id].content_hash
+                    or entry.summary != assigned_by_id[entry.evidence_id].summary
+                    for entry in saved
+                ):
+                    raise AppError(ErrorCode.ARTIFACT_INTEGRITY_FAILED, "恢复证据内容或 Artifact 引用与工具结果不一致")
                 recovered[item.attempt_key] = ExecutionRecord(
                     task_id=task.task_id, session_id=context.session_id, worker_type="retrieval_executor",
                     inputs={"payload": args, "task": item.task}, evidence=evidence,
@@ -322,13 +633,30 @@ class RuntimePersistMixin:
         driver._recovered_attempts = recovered
         driver._recovered_verifier_policies = recovered_verifier_policies
 
-    async def _persist_execution(self, context: RunContext, driver: Any, budget: BudgetManager) -> None:
+    async def _persist_execution(
+        self, context: RunContext, driver: Any, budget: BudgetManager, *, allow_artifact_registration: bool = True,
+    ) -> None:
         owner = execution_owner.get()
         events = []
-        async with self.runs.database.transaction() as session:
-            run = await self.runs.fence(session, context.run_id, owner, context.status.value)
-            await self._persist_execution_in_transaction(session, context, driver, budget, events)
-            run.usage_json = json_text(budget.snapshot())
+        artifact_proof_claims: list[tuple[str, str, str, str, str]] = []
+        artifact_id_changes: list[tuple[dict[str, Any], str]] = []
+        evidence_state_changes = []
+        prior_usage = budget.usage.model_dump()
+        try:
+            async with self.runs.database.transaction() as session:
+                run = await self.runs.fence(session, context.run_id, owner, context.status.value)
+                await self._persist_execution_in_transaction(
+                    session, context, driver, budget, events,
+                    allow_artifact_registration=allow_artifact_registration,
+                    artifact_proof_claims=artifact_proof_claims, artifact_id_changes=artifact_id_changes,
+                    evidence_state_changes=evidence_state_changes,
+                )
+                run.usage_json = json_text(budget.snapshot())
+        except BaseException:
+            self._rollback_execution_memory(
+                budget, prior_usage, artifact_id_changes, evidence_state_changes, artifact_proof_claims,
+            )
+            raise
         for event in events:
             await self.events.broadcast_committed(event)
 

@@ -8,8 +8,10 @@ import json
 import random
 import re
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Optional
 
 from tavily import TavilyClient
@@ -28,6 +30,10 @@ class TavilyProvider:
     mode = SourceMode.WEB
     provider_name = "tavily"
     _secret_pattern = re.compile(r"(?<![A-Za-z0-9_])(?:sk|tvly)-[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._-]{8,}|\bapi[_ -]?key\s*[:=]\s*\S+", re.I)
+    _artifact_proof_ttl_seconds = 3600
+    _artifact_proof_limit = 4096
+    _artifact_proofs: OrderedDict[tuple[str, str, str, str, str, str], float] = OrderedDict()
+    _artifact_proof_lock = Lock()
 
     def __init__(
         self,
@@ -80,8 +86,77 @@ class TavilyProvider:
             self._write_cache(args, raw)
         else:
             raw = self._sanitize_external(cached)
+        results = self._map_results(raw, artifact=None, query=str(args["query"]))[: int(args["top_k"])]
+        if not results:
+            return results
         artifact = self._store_raw(call_context, raw)
-        return self._map_results(raw, artifact=artifact, query=str(args["query"]))[: int(args["top_k"])]
+        if artifact:
+            for result in results:
+                result.metadata.extra.update(artifact)
+            if call_context.tool_call_id:
+                self._remember_artifact_proof(
+                    artifact_store=self._artifact_store, run_id=call_context.run_id,
+                    tool_call_id=call_context.tool_call_id, relative_path=artifact["artifact_path"],
+                    sha256=artifact["artifact_sha256"], artifact_id=artifact["artifact_id"],
+                )
+        return results
+
+    @classmethod
+    def has_current_artifact_proof(
+        cls, *, artifact_store: ArtifactStore, run_id: str, tool_call_id: str,
+        relative_path: str, sha256: str, artifact_id: str,
+    ) -> bool:
+        """Compatibility probe; registration uses the consuming variant below."""
+        root = str(artifact_store.root.resolve())
+        key = (root, run_id, tool_call_id, relative_path, sha256, artifact_id)
+        now = time.monotonic()
+        with cls._artifact_proof_lock:
+            expires = cls._artifact_proofs.get(key)
+            return expires is not None and expires > now
+
+    @classmethod
+    def consume_current_artifact_proof(
+        cls, *, artifact_store: ArtifactStore, run_id: str, tool_call_id: str,
+        relative_path: str, sha256: str, artifact_id: str,
+    ) -> bool:
+        # A capability is issued only by search() after a successful immutable
+        # publish and may authorize one registration attempt in this process.
+        root = str(artifact_store.root.resolve())
+        key = (root, run_id, tool_call_id, relative_path, sha256, artifact_id)
+        now = time.monotonic()
+        with cls._artifact_proof_lock:
+            for expired in [item for item, expires in cls._artifact_proofs.items() if expires <= now]:
+                cls._artifact_proofs.pop(expired, None)
+            expires = cls._artifact_proofs.pop(key, None)
+            return expires is not None and expires > now
+
+    @classmethod
+    def restore_artifact_proof(
+        cls, *, artifact_store: ArtifactStore, run_id: str, tool_call_id: str,
+        relative_path: str, sha256: str, artifact_id: str,
+    ) -> None:
+        """Return a claimed capability after its enclosing DB transaction aborts."""
+        root = str(artifact_store.root.resolve())
+        key = (root, run_id, tool_call_id, relative_path, sha256, artifact_id)
+        with cls._artifact_proof_lock:
+            cls._artifact_proofs[key] = time.monotonic() + cls._artifact_proof_ttl_seconds
+            cls._artifact_proofs.move_to_end(key)
+            while len(cls._artifact_proofs) > cls._artifact_proof_limit:
+                cls._artifact_proofs.popitem(last=False)
+
+    @classmethod
+    def _remember_artifact_proof(
+        cls, *, artifact_store: ArtifactStore, run_id: str, tool_call_id: str,
+        relative_path: str, sha256: str, artifact_id: str,
+    ) -> None:
+        root = str(artifact_store.root.resolve())
+        key = (root, run_id, tool_call_id, relative_path, sha256, artifact_id)
+        expires = time.monotonic() + cls._artifact_proof_ttl_seconds
+        with cls._artifact_proof_lock:
+            cls._artifact_proofs[key] = expires
+            cls._artifact_proofs.move_to_end(key)
+            while len(cls._artifact_proofs) > cls._artifact_proof_limit:
+                cls._artifact_proofs.popitem(last=False)
 
     async def _search_with_retry(self, args: dict[str, Any]) -> dict[str, Any]:
         call_args = {
@@ -198,12 +273,20 @@ class TavilyProvider:
         if self._artifact_store is None:
             return None
         call_id = context.tool_call_id or hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
-        stored = self._artifact_store.write_text(
-            f"{context.run_id}/tavily/{call_id}.json",
-            json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str),
-            mime_type="application/json",
+        content = json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        digest = hashlib.sha256(content).hexdigest()
+        relative_path = f"{context.run_id}/tavily/{call_id}/{digest[:16]}.json"
+        stored = self._artifact_store.write_immutable_bytes(
+            relative_path, content, sha256=digest, mime_type="application/json",
+            content_proof_version="tavily_v1",
         )
-        return {"artifact_id": stored.artifact_id, "artifact_path": stored.relative_path}
+        return {
+            "artifact_id": stored.artifact_id,
+            "artifact_path": stored.relative_path,
+            "artifact_sha256": stored.artifact_sha256,
+            "content_proof_version": stored.content_proof_version or "tavily_v1",
+            "artifact_size_bytes": str(stored.size_bytes),
+        }
 
     def _cache_key(self, args: dict[str, Any]) -> str:
         return hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
