@@ -50,14 +50,30 @@ class RuntimeStepHooksMixin:
                 if type(item.attempt) is not int or item.attempt < 1:
                     raise ValueError("attempt must be a positive integer")
                 validate_persistent_id(f"call-{context.run_id}-{task_id}-a{item.attempt}", field="tool_call_id")
-            from deepresearch_agent.persistence.repositories import CheckpointRepository
+            from backend.app.schemas import RunEventCreate
+            from deepresearch_agent.harness.runtime_persistence import _DISPATCH_INTENT, _intent_payload
+            from deepresearch_agent.persistence.repositories import CheckpointRepository, EventRepository
 
-            context.workflow_state = current_driver.snapshot()
+            staged_state = current_driver.snapshot()
+            state = context.model_dump(mode="json")
+            state["workflow_state"] = staged_state
+            intent_event = None
             async with self.runs.database.transaction() as session:
                 await self.runs.fence(session, context.run_id, owner, context.status.value)
                 await self._persist_plan(context, current_driver, session=session)
-                checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, "executing", context.model_dump(mode="json"))
+                checkpoint = await CheckpointRepository.save_in_transaction(session, context.run_id, "executing", state)
+                if (context.status is RunStatus.EXECUTING and pending
+                        and pending[0].batch_id
+                        and all(item.batch_id == pending[0].batch_id and item.batch_pos is not None
+                                and item.plan_generation == context.plan_version for item in pending)):
+                    intent_event = await EventRepository.append_in_transaction(session, RunEventCreate(
+                        run_id=context.run_id, event_type=_DISPATCH_INTENT, stage="executing",
+                        payload=_intent_payload(checkpoint, context.plan_version, pending),
+                    ))
+            context.workflow_state = staged_state
             context.checkpoint_version = checkpoint.version
+            if intent_event is not None:
+                await self.events.broadcast_committed(intent_event)
 
         return _persist_intent
 
