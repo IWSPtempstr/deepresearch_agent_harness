@@ -466,7 +466,7 @@ class CoreActLoopMixin:
             self.coreact_loop.pending_batch = pending_batch
             self.coreact_loop.pending_action = self.coreact_loop.pending_batch[0]
             frozen_pending_by_action = {
-                f"action_{item.task.get('task_id', '')}": item.model_copy(deep=True)
+                item.action_id: item.model_copy(deep=True)
                 for item in self.coreact_loop.pending_batch
             }
             prior_attempt_settlements: dict[str, tuple[bool, dict[str, Any] | None]] = {}
@@ -581,9 +581,11 @@ class CoreActLoopMixin:
                 shared_state=self.state,
                 verify_fn=verify_action,
                 correction_fn=(
-                None if resumed_only
-                else await self._coreact_correction(max_decisions, guidance, pre_verdicts)
-            ),
+                    None if resumed_only else await self._coreact_correction(
+                        max_decisions, guidance, pre_verdicts,
+                        frozen_pending_by_action=frozen_pending_by_action,
+                    )
+                ),
                 commit_fn=commit_action,
                 record_fn=record_action,
                 executed_queries=recent_queries,
@@ -942,6 +944,8 @@ class CoreActLoopMixin:
     async def _coreact_correction(
         self, max_decisions: int, guidance: Any | None = None,
         pre_verdicts: dict[str, Any] | None = None,
+        *,
+        frozen_pending_by_action: dict[str, PendingAction],
     ):
         """定向修正回调（ActionRunner 每个失败动作至多调用一次）。
 
@@ -1004,7 +1008,7 @@ class CoreActLoopMixin:
             original_pending = frozen_pending_by_action.get(action.action_id)
             if original_pending is None:
                 raise AppError(ErrorCode.CONFIGURATION_INVALID, "修正重试缺少原始批次 intent")
-            self.coreact_loop.pending_action = original_pending.retry_copy(
+            pending_retry = original_pending.retry_copy(
                 task=retry_task.model_dump(mode="json"), rubric=br.model_dump(mode="json"),
                 retry_reason=failure_reason,
                 guidance=(
@@ -1016,8 +1020,10 @@ class CoreActLoopMixin:
                     if action.action_id in pre_verdicts else None
                 ),
             )
-            # T-404：修正游标即时持久化——崩溃于重试执行中时恢复能重放该重试，
-            # 而不是静默丢弃候选动作（外部调用仍不承诺恰好一次）。
+            # The marker path uses pending_batch. Persist the same frozen attempt
+            # through both cursor fields before the worker enters the provider.
+            self.coreact_loop.pending_batch.append(pending_retry)
+            self.coreact_loop.pending_action = pending_retry
             await self._coreact_persist_intent(self.state.plan)
             spec: ActionSpec = action.spec.next_attempt(query=retry_query or None)
             return BatchAction(spec=spec, task=retry_task, rubric=br, guidance=action.guidance)

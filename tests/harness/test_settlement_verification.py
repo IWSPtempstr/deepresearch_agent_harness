@@ -2621,3 +2621,189 @@ async def test_observed_unknown_requires_ordered_dispatch_proof(rig, tmp_path, o
     else:
         with pytest.raises(AppError):
             await observed_read_only(runtime, context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_unknown", [False, True], ids=["normal", "unknown"])
+async def test_real_runtime_freezes_correction_before_attempt_two(rig, monkeypatch, retry_unknown):
+    import asyncio
+
+    from deepresearch_agent.harness import coreact_loop
+    from deepresearch_agent.harness.coreact_verifier import CoreActVerifier
+    from deepresearch_agent.harness.dedupe import query_dedupe_key
+    from test_coreact_e2e import action_by_id, ready
+
+    monkeypatch.setattr(coreact_loop, "COREACT_MAX_PARALLEL", 2)
+    monkeypatch.setattr(coreact_loop, "COREACT_SEMANTIC_ENABLED", False)
+    seed_query = "企业资料 覆盖范围"
+    initial_query = "检索增强 基础概念"
+    corrected_query = "知识融合 外部文档索引"
+
+    def seed_prior_batch(_state, result):
+        nodes = result.plan_spec.task_graph.nodes
+        for node in nodes:
+            node.depends_on = ["plan_seed"]
+        nodes.insert(0, TaskNode(
+            task_id="plan_seed", task_type="web_search", source_mode="web",
+            description=seed_query, parameters={"query": seed_query},
+        ))
+
+    rig.orchestrator.mutate = seed_prior_batch
+    rig.orchestrator.controller_model.answers[:] = [
+        action_by_id("plan_1", seed_query), action_by_id("plan_1", initial_query),
+        action_by_id(None, corrected_query), ready(),
+    ]
+    runtime = rig.runtime()
+    main_loop = asyncio.get_running_loop()
+    original_execute = rig.orchestrator.execute_action
+    original_verify = CoreActVerifier.verify
+    verdict_inputs = []
+    query_inputs = []
+    boundaries = []
+
+    def verify(self, **kwargs):
+        verdict = original_verify(self, **kwargs)
+        evidence_by_id = {
+            item.result_id: (item.metadata.source_id, hashlib.sha256(str(item.evidence).encode()).hexdigest())
+            for record in kwargs["records"] for item in record.evidence
+        }
+        verdict_inputs.append((verdict, set(kwargs["ledger_ids"]), evidence_by_id))
+        query_inputs.append(set(kwargs["executed_queries"]))
+        return verdict
+
+    async def read_retry_boundary():
+        async with rig.db.sessions() as session:
+            intents = list(await session.scalars(select(RunEventModel).where(
+                RunEventModel.run_id == rig.id, RunEventModel.event_type == "coreact.dispatch_intent",
+            ).order_by(RunEventModel.event_id)))
+            checkpoint = await runtime.checkpoints.repository.latest(rig.id)
+            initial_checkpoint = await session.get(CheckpointModel, json.loads(intents[1].payload_json)["checkpoint_id"])
+            calls = list(await session.scalars(select(ToolCallModel).where(ToolCallModel.run_id == rig.id)))
+            evidence = list(await session.scalars(select(EvidenceModel).where(EvidenceModel.run_id == rig.id)))
+            terminals = list(await session.scalars(select(RunEventModel).where(
+                RunEventModel.run_id == rig.id, RunEventModel.event_type == "coreact.tool_terminal",
+            ).order_by(RunEventModel.event_id)))
+            return checkpoint, initial_checkpoint, intents, calls, evidence, terminals
+
+    def execute(state, task, **kwargs):
+        if task.attempt == 2:
+            boundaries.append(asyncio.run_coroutine_threadsafe(read_retry_boundary(), main_loop).result(timeout=5))
+        success, error, record = original_execute(state, task, **kwargs)
+        if task.attempt == 1 and task.parameters["query"] == initial_query:
+            record.evidence.clear()
+        if task.attempt == 2 and retry_unknown:
+            record.metadata.environment["dispatch_provenance"] = "unknown"
+            return False, "offline correction outcome unknown", record
+        return success, error, record
+
+    monkeypatch.setattr(CoreActVerifier, "verify", verify)
+    monkeypatch.setattr(rig.orchestrator, "execute_action", execute)
+    result = await runtime.execute_run(rig.id)
+    run = await rig.runs.get(rig.id)
+    assert len(boundaries) == 1, (result.status, run.error_code, run.error_message, rig.counts)
+    checkpoint, initial_checkpoint, intents, initial_calls, initial_evidence, terminals = boundaries[0]
+    retry_snapshot = json.loads(checkpoint.state_json)["workflow_state"]
+    retry_loop = retry_snapshot["coreact"]
+    initial_loop = json.loads(initial_checkpoint.state_json)["workflow_state"]["coreact"]
+    assert len(initial_loop["pending_batch"]) == 2
+    first, second = initial_loop["pending_batch"]
+    retry = retry_loop["pending_action"]
+    assert retry["attempt"] == 2
+    assert retry["task"]["parameters"]["query"] == corrected_query
+    for field in (
+        "batch_id", "batch_pos", "plan_generation", "batch_executed_queries",
+        "batch_prior_ledger_ids", "verifier_policy", "rubric", "guidance", "pre_verification",
+    ):
+        assert retry[field] == first[field], field
+    first_key, second_key = [f"action_{item['task']['task_id']}#a1" for item in (first, second)]
+    retry_key = first_key.replace("#a1", "#a2")
+    assert len(intents) == 3
+    seed_intent, initial_intent, retry_intent = [json.loads(row.payload_json) for row in intents]
+    seed_member, = seed_intent["members"]
+    committed_keys = [seed_member["attempt_key"], first_key, second_key]
+    assert retry_loop["committed_action_attempts"] == committed_keys
+    assert set(retry_loop["attempt_settlements"]) == set(committed_keys)
+    assert retry_intent["checkpoint_id"] == checkpoint.checkpoint_id
+    assert retry_intent["checkpoint_version"] == checkpoint.version
+    assert retry_intent["checkpoint_hash"] == checkpoint.state_hash
+    assert retry_intent["batch_id"] == initial_intent["batch_id"] == first["batch_id"]
+    member, = retry_intent["members"]
+    assert member["attempt_key"] == retry_key and member["position"] == first["batch_pos"]
+    assert member["request_hash"] == canonical_sha256(retry["task"]["parameters"])
+    assert member["frozen_hash"] == canonical_sha256(retry)
+    known_calls = [seed_member["tool_call_id"], *[m["tool_call_id"] for m in initial_intent["members"]]]
+    assert {call.tool_call_id for call in initial_calls} == set(known_calls)
+    assert all(call.status == "completed" for call in initial_calls)
+    assert [json.loads(row.payload_json)["tool_call_id"] for row in terminals] == known_calls
+    assert terminals[-1].event_id < intents[-1].event_id
+
+    # Compare the actual verifier inputs with the ledger prefix recoverable from SQLite.
+    # The ledger assigns IDs to newly merged provider evidence during each action commit.
+    evidence_by_content = {(row.source_id, row.content_hash): row.evidence_id for row in initial_evidence}
+    prefix = set(first["batch_prior_ledger_ids"])
+    assert prefix == {row.evidence_id for row in initial_evidence if row.tool_call_id == seed_member["tool_call_id"]}
+    assert len(prefix) == 1 and len(initial_evidence) == 2
+    frozen_queries = set(first["batch_executed_queries"])
+    assert query_dedupe_key("web_search", seed_query) in frozen_queries
+    assert query_inputs[1:3] == [frozen_queries, frozen_queries]
+    records = {record["record_id"]: record for record in retry_snapshot["state"]["execution_records"]}
+    for index, (key, expected_passed) in enumerate(((first_key, False), (second_key, True)), start=1):
+        verdict, live_ledger_ids, current_evidence = verdict_inputs[index]
+        settlement = retry_loop["attempt_settlements"][key]
+        assert verdict.passed is expected_passed
+        assert settlement["verdict"] == verdict.model_dump(mode="json")
+        record = records[settlement["record_id"]]
+        assert record["task_id"] == verdict.task_id
+        mapped_ids = {evidence_by_content[identity] for identity in current_evidence.values()}
+        assert {entry["result_id"] for entry in record["evidence"]} == mapped_ids
+        assert {row.evidence_id for row in initial_evidence if row.task_id == verdict.task_id} == mapped_ids
+        assert live_ledger_ids == prefix | current_evidence.keys()
+        prefix.update(mapped_ids)
+    assert prefix == {row.evidence_id for row in initial_evidence}
+
+    final_loop = result.workflow_state["coreact"]
+    assert rig.counts["tool"] == 4
+    if not retry_unknown:
+        assert result.status is RunStatus.COMPLETED
+        assert final_loop["observed_unknowns"] == []
+        assert len(verdict_inputs) == 4
+        verdict, live_ledger_ids, current_evidence = verdict_inputs[3]
+        assert verdict.attempt == 2 and verdict.passed is True
+        assert query_inputs[3] == frozen_queries
+        assert live_ledger_ids == prefix | current_evidence.keys()
+        assert final_loop["attempt_settlements"][retry_key]["verdict"] == verdict.model_dump(mode="json")
+    else:
+        assert len(verdict_inputs) == 3
+        assert final_loop["pending_batch"] == [retry] and final_loop["pending_action"] == retry
+
+    assert retry_loop["pending_batch"] == [retry]
+    assert {item["result_id"] for record in records.values() for item in record["evidence"]} == prefix
+    assert all(call["tool_call_id"] != member["tool_call_id"]
+               for record in records.values() for call in record["tool_calls"])
+    if not retry_unknown:
+        return
+
+    assert retry_key not in final_loop["attempt_settlements"]
+    assert retry_key not in final_loop["committed_action_attempts"]
+    markers = final_loop["observed_unknowns"]
+    assert len(markers) == 1 and markers[0]["attempt"] == 2
+    assert markers[0]["query_fingerprint"] == canonical_sha256(retry["task"]["parameters"])
+    assert result.status is RunStatus.EXECUTING
+    async with rig.db.sessions() as session:
+        calls = list(await session.scalars(select(ToolCallModel).where(ToolCallModel.run_id == rig.id)))
+        evidence = list(await session.scalars(select(EvidenceModel).where(EvidenceModel.run_id == rig.id)))
+        terminals = list(await session.scalars(select(RunEventModel).where(
+            RunEventModel.run_id == rig.id, RunEventModel.event_type == "coreact.tool_terminal",
+        )))
+    assert len(calls) == len(terminals) == 3
+    assert all(call.tool_call_id.endswith("-a1") for call in calls)
+    assert {row.evidence_id for row in evidence} == prefix
+    before = await runtime.checkpoints.repository.latest(rig.id)
+    durable_loop = json.loads(before.state_json)["workflow_state"]["coreact"]
+    assert durable_loop == final_loop
+    counts = rig.counts.copy()
+    restarted = await rig.runtime().execute_run(rig.id)
+    after = await runtime.checkpoints.repository.latest(rig.id)
+    assert restarted.workflow_state["coreact"] == durable_loop
+    assert rig.counts == counts
+    assert (after.checkpoint_id, after.state_hash) == (before.checkpoint_id, before.state_hash)
